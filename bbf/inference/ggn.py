@@ -132,6 +132,23 @@ def shadow_rows(problem: Problem, S, u_hat):
     return out
 
 
+def jacobian_scale(S: np.ndarray, S0: np.ndarray) -> np.ndarray:
+    r"""Per bin (raveled), the factor :math:`S_b / S_{0,b}` that turns rows frozen at :math:`S_0` into rows that follow :math:`S` (see `assemble`); 1 where either is 0, clipped to [1e-3, 1e3]."""
+    s_now, s_then = np.ravel(S), np.ravel(S0)
+    ok = (s_now > 0) & (s_then > 0)
+    return np.where(ok, np.clip(s_now / np.where(ok, s_then, 1.0), 1e-3, 1e3), 1.0)
+
+
+def shadow_blocks(coef: np.ndarray, block: int) -> sp.csr_matrix:
+    r"""(n_ps * nb, n_ps * n_bins) sum of each dark block's bins weighted by `shadow_rows`' coef (n_ps, n_bins), ping-sides in order; bins past the last whole block are left out."""
+    n_ps, nbin = coef.shape
+    nb = nbin // block
+    row = np.arange(n_ps * nbin)
+    keep = np.tile(np.arange(nbin) < nb * block, n_ps)
+    blk = row // nbin * nb + np.minimum(row % nbin // block, nb - 1)
+    return sp.csr_matrix((coef.ravel()[keep], (blk[keep], row[keep])), shape=(n_ps * nb, n_ps * nbin))
+
+
 def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, Jb=None, psi=None, S0=None,
              fr=None, hz=None, prior=None, u_ratio=None) -> sp.csc_matrix:
     r"""The augmented GGN matrix :math:`H` (size from `layout`), symmetric positive semidefinite plus priors.
@@ -185,8 +202,6 @@ def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, Jb=
         vals.append(Mc.data)
 
     B, nbin = problem.theta.block, problem.n_bins
-    nb = nbin // B
-    in_block = np.arange(nbin) < nb * B
     J_all, dS_all, gain_all = [], [], []  # per pass, for the ratio match's rows across passes
     std = np.array([problem.theta.at(side).log_kappa_std for side in (0, 1)])
     for p, (W, a, c) in enumerate(pw):
@@ -199,9 +214,7 @@ def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, Jb=
         row = np.arange(len(w))
         scale = np.ones(len(w))
         if S0 is not None:
-            s_now, s_then = S[p].ravel(), S0[p].ravel()
-            ok = (s_now > 0) & (s_then > 0)
-            scale = np.where(ok, np.clip(s_now / np.where(ok, s_then, 1.0), 1e-3, 1e3), 1.0)
+            scale = jacobian_scale(S[p], S0[p])
             Jp = sp.csr_matrix(sp.diags(scale) @ Jp)
         J_all.append(Jp)
         ps = row // nbin  # ping-side of each row
@@ -216,9 +229,7 @@ def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, Jb=
         # shadow blocks: one row per block, sum of its bins' J rows times the coefficient
         agg = G = None
         if sh is not None:
-            keep = np.tile(in_block, n_ps)
-            block = ps * nb + np.minimum(row % nbin // B, nb - 1)
-            agg = sp.csr_matrix((sh[p].ravel()[keep], (block[keep], row[keep])), shape=(n_ps * nb, len(w)))
+            agg = shadow_blocks(sh[p].reshape(n_ps, nbin), B)
             G = agg @ Jp
             add(G.T @ G)
         if free:
