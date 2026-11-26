@@ -78,6 +78,9 @@ def _tau2(rho: float, sigma: float, alpha: int) -> float:
     return math.gamma(nu) / (math.gamma(alpha) * 4 * math.pi * kappa2**nu * sigma**2)
 
 
+tau2 = _tau2  # public name: :math:`\tau^2(\rho, \sigma, \alpha)` of the module docstring
+
+
 def precision(mesh: Mesh, rho: float, sigma: float, alpha: int = 2) -> sp.csc_matrix:
     r"""Sparse precision :math:`\Lambda(\rho, \sigma)` of the Matérn part, SPDE order :math:`\alpha \in \{2, 3\}`."""
     if alpha not in (2, 3):
@@ -216,6 +219,11 @@ class Prior:
             out.append(sp.csr_matrix((vals, (rows, t.ravel())), shape=(m, self.mesh.n_vertices)))
         return out[0], out[1]
 
+    @property
+    def grad_rows(self) -> tuple[sp.csr_matrix, sp.csr_matrix]:
+        r"""Public name of `_grad_rows`: (m, n) maps from vertex values to each face's gradient, x and y."""
+        return self._grad_rows
+
     def _face_gradient(self, u):
         Gx, Gy = self._grad_rows
         return Gx @ u, Gy @ u
@@ -223,6 +231,8 @@ class Prior:
     def _slope_weights(self, gx, gy):
         nu, s = self.slope_nu, self.slope
         return self._face_mask() * (nu + 2) / ((nu + 2) * s**2 + gx**2 + gy**2)
+
+    slope_weights = _slope_weights  # public name
 
     def at(self, d: np.ndarray, beta: np.ndarray) -> Self:
         r"""This prior with the heavy-tailed slope factor's curvature taken at (d, :math:`\beta`); itself otherwise."""
