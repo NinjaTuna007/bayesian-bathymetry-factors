@@ -63,8 +63,12 @@ class FirstReturn:
     du: float = DU
     row_tol: float = ROW_TOL
 
+    r_max_fixed: float | None = None  # r_max to use instead of the largest r0, e.g. the whole problem's for a slice of it
+
     @cached_property
     def r_max(self) -> float:
+        if self.r_max_fixed is not None:
+            return float(self.r_max_fixed)
         return float(max(np.nanmax(r, initial=1.0) for r in self.r0))
 
     @cached_property
@@ -112,17 +116,19 @@ def _batched(mesh: M.Mesh, side: int, tau: float):
     return jax.jit(jax.vmap(lambda d, pose, u: nearest(mesh, d, pose, side, u, tau), in_axes=(None, 0, None)))
 
 
-def first_return_term(mesh: M.Mesh, d, poses: list[np.ndarray], fr: FirstReturn, chunk: int = 256):
+def first_return_term(mesh: M.Mesh, d, poses: list[np.ndarray], fr: FirstReturn, chunk: int = 256,
+                      scores: bool = False):
     r"""Over all passes: :math:`\sum_{t,c} \log p(r_{0,t,c} \mid d)`, its gradient in d (n,), and the GGN rows.
 
     Returns (value, grad, A, W): A (m, n) sparse, one row :math:`\partial \tilde r / \partial d` per
     scored ping-side, and W (m,) their Fisher weights, so the term's GGN is :math:`A^\top W A`.
+    With `scores`, also s (m,), each row's :math:`\partial \log p / \partial \tilde r` (`log_mix`'s second output).
     """
     n = mesh.n_vertices
     d = jnp.asarray(d, dtype=float)
     u = jnp.asarray(fr.u)
     total, grad = 0.0, np.zeros(n)
-    rows, cols, vals, weights = [], [], [], []
+    rows, cols, vals, weights, score = [], [], [], [], []
     m = 0
     for P, r0 in zip(poses, fr.r0, strict=True):
         for side in (0, 1):
@@ -146,8 +152,11 @@ def first_return_term(mesh: M.Mesh, d, poses: list[np.ndarray], fr: FirstReturn,
                 cols.append(vid[keep])
                 vals.append(coef[keep])
                 weights.append(W)
+                score.append(g)
                 m += len(lp)
     if m == 0:
-        return total, grad, sp.csr_matrix((0, n)), np.zeros(0)
+        out = (total, grad, sp.csr_matrix((0, n)), np.zeros(0))
+        return out + (np.zeros(0),) if scores else out
     A = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(m, n))
-    return total, grad, A, np.concatenate(weights)
+    out = (total, grad, A, np.concatenate(weights))
+    return out + (np.concatenate(score),) if scores else out

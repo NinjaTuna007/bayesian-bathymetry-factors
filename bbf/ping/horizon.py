@@ -233,12 +233,13 @@ def margins(mesh: M.Mesh, d, poses, side: int, theta: Theta, u, dr: float, n_blo
 
 
 def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarray], theta: Theta, u, dr: float,
-                 hz: Horizon, rows: bool = True, chunk: int = 32):
+                 hz: Horizon, rows: bool = True, chunk: int = 32, scores: bool = False):
     r"""Over all passes: :math:`\sum \log p(\ell_j \mid d)` over the scored blocks, its gradient in d (n,), and the GGN rows.
 
     Returns (value, grad, A, W) with A (m, n) sparse, one row :math:`\partial m_j / \partial d` per
     scored block, and W (m,) the Fisher weights, so the term's GGN is :math:`A^\top W A`. Without
-    `rows`, only the value (grad, A, W None).
+    `rows`, only the value (grad, A, W None). With `scores` (and `rows`), also s (m,), each row's
+    :math:`\partial \log p(\ell_j) / \partial m_j`.
     """
     if hz.use is None:
         raise ValueError("Horizon.use is not set: build it with scored_blocks")
@@ -248,7 +249,7 @@ def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarr
     u_key = tuple(np.asarray(u).tolist())
     total = 0.0
     grad = np.zeros(n) if rows else None
-    rr, cc, vv, ww = [], [], [], []
+    rr, cc, vv, ww, ss = [], [], [], [], []
     m_rows = 0
     for P, lab, use in zip(poses, labels, hz.use, strict=True):
         nb = lab.shape[-1]
@@ -298,11 +299,14 @@ def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarr
                     cc.append(Rc.col[k])
                     vv.append(Rc.data[k])
                     ww.append(W[t][order])
+                    ss.append(g[t][order])
                     m_rows += len(order)
     if not rows:
         return total, None, None, None
     if m_rows == 0:
-        return total, grad, sp.csr_matrix((0, n)), np.zeros(0)
+        out = (total, grad, sp.csr_matrix((0, n)), np.zeros(0))
+        return out + (np.zeros(0),) if scores else out
     A = sp.csr_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))), shape=(m_rows, n))
-    return total, grad, A, np.concatenate(ww)
+    out = (total, grad, A, np.concatenate(ww))
+    return out + (np.concatenate(ss),) if scores else out
 
