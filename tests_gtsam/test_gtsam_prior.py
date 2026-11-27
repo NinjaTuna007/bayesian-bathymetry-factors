@@ -80,8 +80,11 @@ def test_prior_graph_mode_is_ola_mode(small: M.Mesh) -> None:
     np.testing.assert_allclose(d_new, prior.X @ prior.mu_beta, atol=1e-8)
 
 
-def test_reflectivity_graph_matches_ola(small: M.Mesh) -> None:
-    refl = Reflectivity(small, rho=2.0, sigma=0.7)
+@pytest.mark.parametrize("with_mean", [False, True])
+def test_reflectivity_graph_matches_ola(small: M.Mesh, with_mean: bool) -> None:
+    """Error, H and gradient of the field's prior are Ola's, about zero or about a known mean."""
+    mean = 0.3 * np.sin(small.vertices[:, 0] / 2) if with_mean else None
+    refl = Reflectivity(small, rho=2.0, sigma=0.7, mean=mean)
     xi = 0.4 * np.cos(small.vertices[:, 0]) * np.sin(small.vertices[:, 1] / 2)
     g = reflectivity_graph(refl)
     vals = insert_per_vertex(gtsam.Values(), xi, key=R)
@@ -121,10 +124,13 @@ def test_bowl_design_matches_ola(small: M.Mesh, ordering: Ordering) -> None:
 
 
 @pytest.mark.parametrize("nu", [None, 1.0])
-def test_slope_factor_matches_ola(small: M.Mesh, nu: float | None, ordering: Ordering) -> None:
-    """Gaussian slope: error, H and gradient are Ola's. Student-t: H is his reweighted `Prior.at(d, beta)`, the gradient exact."""
+@pytest.mark.parametrize("seen", [False, True])
+def test_slope_factor_matches_ola(small: M.Mesh, nu: float | None, seen: bool, ordering: Ordering) -> None:
+    """Gaussian slope: error, H and gradient are Ola's. Student-t: H is his reweighted `Prior.at(d, beta)`, the gradient
+    exact. With `seen`, on every other face only (Ola's `slope_faces`)."""
+    faces = (np.arange(len(small.triangles)) % 2 == 0) if seen else None
     prior = P.Prior(small, rho=3.0, sigma=0.5, mu_beta=np.array([20.0]), Sigma_beta=np.array([[4.0]]), slope=0.2,
-                    slope_nu=nu)
+                    slope_nu=nu, slope_faces=faces)
     d, beta = point(small, prior)
     err, H, eta = linearised(prior, d, beta, ordering)
     if nu is None:

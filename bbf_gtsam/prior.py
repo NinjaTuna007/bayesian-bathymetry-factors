@@ -42,7 +42,7 @@ import scipy.sparse as sp
 
 from bbf.match.reflectivity import Reflectivity
 from bbf.mesh import Mesh
-from bbf.prior.spde import Prior, mass, operator, stiffness, tau2
+from bbf.prior.spde import Prior, mass, operator, slope_weight, stiffness, tau2
 
 from bbf_gtsam.keys import B, D, R
 
@@ -97,12 +97,12 @@ def spde_sqrt(mesh: Mesh, rho: float, sigma: float, alpha: int = 2) -> tuple[sp.
     return Rm, [np.arange(3 * e, 3 * e + 3) for e in range(len(tri))]
 
 
-def _linear_factor(keys: list[int], blocks: list[np.ndarray]) -> gtsam.CustomFactor:
-    """CustomFactor with the linear residual sum_k A_k x_k and unit noise."""
+def _linear_factor(keys: list[int], blocks: list[np.ndarray], offset: np.ndarray | None = None) -> gtsam.CustomFactor:
+    """CustomFactor with the linear residual sum_k A_k x_k - offset and unit noise."""
     m = blocks[0].shape[0]
 
     def error(this: gtsam.CustomFactor, values: gtsam.Values, H: list[np.ndarray] | None) -> np.ndarray:
-        r = np.zeros(m)
+        r = np.zeros(m) if offset is None else -np.asarray(offset, float)
         for k, A in zip(keys, blocks):
             r += A @ values.atVector(k)
         if H is not None:
@@ -117,10 +117,12 @@ def spde_factors(Rm: sp.csr_matrix,
                  groups: list[np.ndarray],
                  key: Callable[[int], int] = D,
                  X: np.ndarray | None = None,
-                 beta_key: int | None = None) -> list[gtsam.CustomFactor]:
-    r"""One linear factor per row group: residual :math:`R_g (x - X\beta)`, or :math:`R_g x` without a trend.
+                 beta_key: int | None = None,
+                 mean: np.ndarray | None = None) -> list[gtsam.CustomFactor]:
+    r"""One linear factor per row group: residual :math:`R_g (x - X\beta - \mu)`, or :math:`R_g (x - \mu)` without a trend.
 
-    key(i): the key of vertex i's scalar (depth or log reflectivity); X (n, p) and beta_key: the trend.
+    key(i): the key of vertex i's scalar (depth or log reflectivity); X (n, p) and beta_key: the trend;
+    mean (n,): a known prior mean :math:`\mu` (default zero), e.g. `Reflectivity.mean`.
     """
     out = []
     for g in groups:
@@ -134,26 +136,34 @@ def spde_factors(Rm: sp.csr_matrix,
                 raise ValueError("a trend key needs its design X")
             keys.append(beta_key)
             blocks.append(-A @ X[cols])
-        out.append(_linear_factor(keys, blocks))
+        out.append(_linear_factor(keys, blocks, None if mean is None else Rg @ np.asarray(mean, float)))
     return out
 
 
 class SlopeFactor:
-    r"""Builds the CustomFactor of Ola's slope prior on one face: rows :math:`\sqrt{w_f} G_f` on its depths and the trend."""
+    r"""Builds the CustomFactor of Ola's slope prior on one face: rows :math:`\sqrt{w_f} G_f` on its depths and the trend.
 
-    def __init__(self, prior: Prior, face: int, key: Callable[[int], int] = D, beta_key: int = B(0)) -> None:
+    face_mask: the face's entry of Ola's `Prior.face_mask` (1 on, 0 off), which multiplies its weight as it does his.
+    """
+
+    def __init__(self,
+                 prior: Prior,
+                 face: int,
+                 key: Callable[[int], int] = D,
+                 beta_key: int = B(0),
+                 face_mask: float = 1.0) -> None:
         Gx, Gy = prior.grad_rows  # Ola's face gradient operators, (m, n) each
-        self.prior = prior
+        self.prior, self.face_mask = prior, face_mask
         self.verts = np.asarray(prior.mesh.triangles[face])
         self.G = np.vstack([Gx[face, self.verts].toarray(), Gy[face, self.verts].toarray()])  # (2, 3)
         self.X = prior.X[self.verts]  # (3, p)
         self.keys = [key(int(v)) for v in self.verts] + [beta_key]
 
     def weight(self, grad_u: np.ndarray) -> float:
-        """:math:`w_f`: :math:`1/s^2` for the Gaussian factor, Ola's IRLS weight at this gradient for the Student-t."""
+        """:math:`w_f`: :math:`1/s^2` for the Gaussian factor, Ola's IRLS weight at this gradient for the Student-t; times `face_mask`."""
         if self.prior.slope_nu is None:
-            return 1.0 / self.prior.slope**2
-        return float(self.prior.slope_weights(grad_u[0], grad_u[1]))
+            return self.face_mask / self.prior.slope**2
+        return self.face_mask * float(slope_weight(grad_u @ grad_u, self.prior.slope_nu, self.prior.slope))
 
     def error(self, this: gtsam.CustomFactor, values: gtsam.Values, H: list[np.ndarray] | None) -> np.ndarray:
         d = np.array([values.atVector(k)[0] for k in self.keys[:3]])
@@ -177,8 +187,10 @@ def prior_graph(prior: Prior, key: Callable[[int], int] = D, beta_key: int = B(0
     for f in spde_factors(Rm, groups, key, prior.X, beta_key):
         g.add(f)
     if prior.slope is not None:
-        for face in range(len(prior.mesh.triangles)):
-            g.add(SlopeFactor(prior, face, key, beta_key).factor())
+        # Ola's face mask weights the factor per face (`slope_faces`); a face of weight 0 gets no factor
+        mask = prior.face_mask()
+        for face in np.flatnonzero(mask):
+            g.add(SlopeFactor(prior, int(face), key, beta_key, float(mask[face])).factor())
     cov = np.atleast_2d(prior.Sigma_beta).astype(float)
     g.add(gtsam.PriorFactorVector(beta_key,
                                   np.atleast_1d(prior.mu_beta).astype(float),
@@ -190,7 +202,7 @@ def reflectivity_graph(refl: Reflectivity, key: Callable[[int], int] = R) -> gts
     r"""Factors of :math:`\log p(\xi)` for Ola's `bbf.match.Reflectivity` (alpha 2, no trend)."""
     Rm, groups = spde_sqrt(refl.mesh, refl.rho, refl.sigma, 2)
     g = gtsam.NonlinearFactorGraph()
-    for f in spde_factors(Rm, groups, key):
+    for f in spde_factors(Rm, groups, key, mean=refl.mean):
         g.add(f)
     return g
 

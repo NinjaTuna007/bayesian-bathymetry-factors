@@ -1,12 +1,17 @@
 # Porting `bbf` to GTSAM
 
 Branch `gt-sam`, started from `main` at `a762542`, fast-forwarded 2026-11-26 to Ola's `inference` at `b9e20a4`
-("Add far edge, bowl trend, Student-t slope prior"), which contains `main` and `match-factor`.
+("Add far edge, bowl trend, Student-t slope prior"), which contains `main` and `match-factor`. Branch
+`gt-sam-main` (2026-11-27): `gt-sam` rebased onto Ola's `main` at `fa29f74` ("Reassign ratio visits after
+every accepted step"), which adds the ratio match on ring cells, the coarse depth step and the slope factor on
+seen faces; `origin/continuation` and `origin/diagnostics` are left out as unmerged experiments.
 Status: every factor of Ola's current method is a GTSAM factor (prior with bowl trend and slope factor,
-reflectivity prior, ping factor with the shadow term and the shared field, first-return, horizon), and
-Ola's inner Gauss-Newton loop and Laplace step run on the GTSAM graph (`bbf_gtsam/gauss_newton.py`).
-20 tests in `tests_gtsam/` pass; inside Ola's full `infer` outer loop on his synthetic scene, with all
-those switches on, the GTSAM driver gives his result to 1e-13 (see "Order of work", 4). Not ported:
+on all or on the seen faces, reflectivity prior, ping factor with the shadow term and the shared field,
+first-return, horizon, and one factor per matched cell of the ratio match), and Ola's inner Gauss-Newton
+loop (with his coarse step and per-step reassignment) and Laplace step run on the GTSAM graph
+(`bbf_gtsam/gauss_newton.py`, the graph in `bbf_gtsam/posterior.py`).
+35 tests in `tests_gtsam/` pass; inside Ola's full `infer` outer loop on his synthetic scene, with all
+those switches on, the GTSAM driver gives his result to 1e-13 (see "Order of work", 4 and 5). Not ported:
 free sonar parameters `psi`, pose keys. Nothing here replaces `bbf/`; the port calls it.
 
 ## Goal and ground rules
@@ -54,15 +59,17 @@ block `C` of the paper is then the d-x block of the joint system, and the "consi
 |---|---|---|---|
 | `prior.spde.Prior`: `log p(beta)` | `PriorFactorVector` (`mu_beta`, `Sigma_beta`) | `b` | 3 |
 | `prior.spde.Prior`: `log p(d \| beta)`, `Lambda` (any `design`, e.g. `bowl_design`) | `prior_graph` / `spde_factors` (CustomFactor, linear), see below | one-ring of `d(i)` + `b` | 1 per vertex (alpha 2) / 3 per triangle (alpha 3) |
-| `prior.spde.Prior` slope factor (`slope`, `slope_nu`) | `SlopeFactor` (CustomFactor, one per face; Student-t reweighted at the point it is evaluated, as `Prior.at`) | the face's 3 `d(i)` + `b` | 2 per face |
-| `match.reflectivity.Reflectivity`: `log p(xi)` | same rows, no trend | one-ring of `r(i)` | as above |
+| `prior.spde.Prior` slope factor (`slope`, `slope_nu`, `slope_faces`) | `SlopeFactor` (CustomFactor, one per face that carries it, weighted by its entry of Ola's `Prior.face_mask`; Student-t reweighted at the point it is evaluated, as `Prior.at`) | the face's 3 `d(i)` + `b` | 2 per face |
+| `match.reflectivity.Reflectivity`: `log p(xi)` (about its `mean`, if given) | same rows, no trend | one-ring of `r(i)` | as above |
 | `objective.data_term` + `objective.render` + `inference.jacobian` + `ggn.ping_weights` | `PingFactor` (CustomFactor, one per ping, both sides; Ola's data term evaluated once per point for all pings, `PingContext.data_term_at`) | `d` and `r` under the ping-side's footprint, `u(tc)`; later `p`, `x(t)` | 1 per scored bin + 1 for `u`'s prior |
 | `ping.shadow.log_shadow_side`, `ggn.shadow_rows` (dark blocks) | rows of `PingFactor` (only without the horizon factor) | same | 1 per dark block |
 | `ping.first_return.first_return_term` | `DepthRowsFactor` built by `first_return_graph` (one per ping, both sides) | `d` of the pruned rows, later `x(t)` | 1 per ping-side with an echo |
 | `ping.horizon.horizon_term` | `DepthRowsFactor` built by `horizon_graph` (one per ping, both sides) | `d` of the pruned rows (own and crest triangles), later `x(t)` | 1 per scored block |
 | `Problem.psi_log_prior` | not ported (`PriorFactorVector` on `p` once the ping factor has a `psi` key) | `p` | 6 |
-| match | there is no pairwise match factor on `main` any more: passes are matched through the shared field `xi`, so the "match factor" is the `r(i)` keys in every `PingFactor` plus the field's prior | | |
+| match through the shared field `xi` (`Problem.refl`) | the `r(i)` keys in every `PingFactor` plus the field's prior | | |
+| `match.ratio` (`Problem.ratio`): `log_ratio_match` in the data term, `fisher_rows` in `ggn.assemble` | `CellFactor` (`bbf_gtsam/ratio_match.py`, one per matched cell, square or ring): rows `sqrt(tau) diag(sqrt k)(I - 1 w^T) d eta / d d`, `w = k/K`, the square root of the cell's Fisher information `diag(k) - k k^T / K`, built from Ola's `fisher_rows` as `A - diag(sqrt(k/K)) B[cell]`; residuals `-sqrt(tau) s_v / sqrt(k_v)` with `s_v` from Ola's `log_ratio_match` by JAX; matched bins out of the `PingFactor`s (`Problem.uses`) | `d` under the visits' bins | 1 per visit |
 | `match.cells` | stays a diagnostic outside the graph | | |
+| `inference.loop.jacobians` (frozen J per round) | `bbf_gtsam/jacobians.py`: the `Jacobians` type, a ping's two sides stacked and rescaled by S/S0 (`ping_jacobian`), all bins stacked (`stacked_jacobian`), shared by the ping and cell factors | | |
 | `inference.loop.infer` (labels, valid, `scored_blocks`, `measured_floor`, `calibrate`, `search_trend`) | stays in numpy/JAX; rebuilds the graph each round | | |
 | `inference.gauss_newton` | `bbf_gtsam.gauss_newton.gauss_newton`: his step logic, graph rebuilt and linearised each step, solved by GTSAM | | |
 | `inference.laplace` | `bbf_gtsam.laplace.laplace`: `gtsam.Marginals` (exact `[H^{-1}]_ii` from the Bayes tree) | | |
@@ -180,7 +187,7 @@ Test (`tests_gtsam/test_gtsam_prior.py`, run `.venv/bin/python -m pytest tests_g
 Per inner Gauss-Newton step (`bbf_gtsam/gauss_newton.py`, Ola's `gauss_newton` in logic, his step
 limits imported from his module):
 
-1. The graph is built at the current point (`posterior_graph`; the ping factors on the round's frozen
+1. The graph is built at the current point (`posterior.posterior_graph`; the ping factors on the round's frozen
    J, the Student-t slope reweighted there, the log-gain modes `u_hat` warm from his last evaluation)
    and linearised. `linear_system` reads the whitened `(A, b)` back (`sparseJacobian_`) for what the
    step logic needs besides the solve: `diag(H)`, the gradient, and `H delta` for the predicted gain.
@@ -190,7 +197,13 @@ limits imported from his module):
    first (`Ordering.ColamdConstrainedLast…`, `eliminatePartialSequential`) and solved with the held
    keys at 0 (`solve_moving`); a `noiseModel.Constrained` instead forces GTSAM's constrained QR, which
    was 3e-4 off a dense solve.
-4. Ola's step-limit loop, acceptance on `objective.value`, and lambda following the gain ratio.
+4. Ola's step-limit loop, acceptance on `objective.value`, and lambda following the gain ratio. With
+   `coarse`, every other iteration first tries his coarse step: his `coarse_step` on the linearised
+   `H` and gradient permuted into his layout (`Q^T H Q` couples whole patches of seabed: a dense
+   reduced system, his CHOLMOD solve, not a factor graph), his cap by a quantile of `|dd|`, clip and
+   halving. With `reassign`, after every accepted step his new ratio assignment at the trial's render,
+   and his compiled data terms rebound to it (`DataTerm.rebind`), which the graph then evaluates with
+   (`PingContext.term`) instead of compiling its own.
 5. The graph's data term at a point starts its log-gain modes where Ola's evaluation there started
    (`LinearizationPoint.u_start`: the previous point's modes, none at the start), not at the modes he ended
    with: his warm evaluation takes only a few Newton steps, and on a multimodal ping-side the other
@@ -236,8 +249,19 @@ on 1e5 vertices that wants a check.
    `value_and_grad` has just done, 13 s; the per-ping exact-gradient VJPs for the remainders 5 s; and the
    first-return and horizon rows ping by ping 5 s. GTSAM's own linearisation and solve are not among
    the large items.
-5. Pose keys and odometry factors with simulated drift; the pose columns of each data factor.
-6. C++ factors where Python callbacks dominate (ping factor first), with `error() = -log p`.
+5. **Done** (`gt-sam-main`): Ola's `main` at `fa29f74`. Ratio match (`bbf_gtsam/ratio_match.py`, `CellFactor`):
+   at the start of the ratio problem (ring and square cells, held gains and shapes, model error 0.3, temper
+   0.5) the graph's H equals `ggn.assemble` with the ratio rows and its gradient his `value_and_grad`; the
+   match remainder is rounding at the point J is taken; four GN steps give his `ell`, lambda and point
+   plain, with the coarse step, and with the visits reassigned every step; the marginals equal
+   `diag(inv(H))` (`tests_gtsam/test_gtsam_match.py`). Slope factor on seen faces and the field's mean:
+   `tests_gtsam/test_gtsam_prior.py`. End to end: his `infer` (2 rounds) on the scene of `tests/test_inference_loop.py` with the ratio match on ring
+   cells, visits reassigned every step, the coarse step (4 m), first return, horizon and the Student-t slope on seen
+   faces, his GN swapped for this one: same 10 GN entries, `ell` to 2.3e-16, depths to 4.3e-14 m, the same last
+   assignment (231 cells, 462 visits); 51 s against his 41 s
+   (`journal/scripts/gtsam_infer_ratio_e2e.py`).
+6. Pose keys and odometry factors with simulated drift; the pose columns of each data factor.
+7. C++ factors where Python callbacks dominate (ping factor first), with `error() = -log p`.
 
 ## Environment
 
@@ -262,4 +286,8 @@ Small and additive, so Ola can take them; his suite passes with them. Existing c
 | `bbf/ping/horizon.py` | `horizon_term` | `scores=False` keyword: with it, also returns each row's `d log p / d m_j` |
 | `bbf/prior/spde.py` | `tau2` (new) | public alias of `_tau2` |
 | `bbf/prior/spde.py` | `Prior.grad_rows` (new) | public property for `_grad_rows` |
-| `bbf/prior/spde.py` | `Prior.slope_weights` (new) | public method for `_slope_weights` |
+| `bbf/prior/spde.py` | `slope_weight` (new) | the Student-t slope factor's IRLS weight of one face, out of `Prior._slope_weights`, which calls it (since `slope_faces`, `_slope_weights` returns every face's) |
+| `bbf/inference/ggn.py` | `ratio_means_dI_dS` (new) | the ratio match's per-bin means and their derivatives in `S`, out of `assemble`, which calls it |
+| `bbf/inference/objective.py` | `ratio_gains_used` (new) | the gains the ratio match uses at a render (the held ones, else their modes), out of `value_and_grad`, which calls it |
+| `bbf/inference/gauss_newton.py` | `cap_coarse_step`, `halve_until_ascent`, `COARSE_TRIES` (new) | the coarse step's quantile cap and clip, and its halving until `ell` rises, out of `gauss_newton`, which calls them |
+| `bbf/prior/spde.py` | `Prior.face_mask` (new) | public alias of `_face_mask` |

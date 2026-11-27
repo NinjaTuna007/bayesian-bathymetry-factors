@@ -1,4 +1,4 @@
-"""GTSAM keys of the bathymetry graph (see docs/GTSAM-PORT.md, "Variables"), and the point the graph is built at."""
+"""GTSAM keys of the bathymetry graph (see docs/GTSAM-PORT.md, "Variables"), and the point a graph is built at."""
 from dataclasses import dataclass
 
 import gtsam

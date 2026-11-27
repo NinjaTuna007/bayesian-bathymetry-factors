@@ -36,29 +36,39 @@ import numpy as np
 import scipy.sparse as sp
 
 from bbf.inference import ggn
-from bbf.inference.objective import Problem, data_term, data_vjp, render
+from bbf.inference.objective import DataTerm, Problem, data_vjp, render
 
-from bbf_gtsam.keys import D, R, U, LinearizationPoint
 from bbf_gtsam.depth_rows import cap_residuals
-
-Jacobians = list[list[list[sp.csr_matrix]]]  # J[p][t][c]: frozen Jacobian of pass p, ping t, side c, (B, nf)
+from bbf_gtsam.jacobians import Jacobians, ping_jacobian, stacked_jacobian
+from bbf_gtsam.keys import D, LinearizationPoint, R, U
+from bbf_gtsam.ratio_match import MatchAt, cell_rows, match_at
 
 
 @dataclass(frozen=True)
 class DataTermAt:
-    """Ola's data term at one point, per pass: renders S (n, 2, B), modes u_hat (n, 2), and dF/dS (n, 2, B)."""
+    """Ola's data term at one point, per pass: renders S (n, 2, B), modes u_hat (n, 2), the ping factors' dF/dS (n, 2, B),
+    the bins they score (`Problem.uses`, (n, 2, B)), and the ratio match (None without one), whose part of dF/dS is in
+    `match.dF_dS`, not in `dF_dS`."""
     S: list[np.ndarray]
     u_hat: list[np.ndarray]
     dF_dS: list[np.ndarray]
+    uses: list[np.ndarray]
+    match: MatchAt | None
 
 
 @dataclass
 class PingContext:
-    """What every ping factor of a problem shares: the problem, the linearisation point, and Ola's data term at the last point asked for."""
+    """What every factor of one graph shares: the problem, the linearisation point, Ola's data term, the frozen Jacobians
+    J[p][t][c] (as `bbf.inference.loop.jacobians`) and the render S0 they were taken at (None: rows not rescaled), and
+    the data term and the matched cells' rows at the last point asked for."""
     problem: Problem
     point: LinearizationPoint
+    term: DataTerm  # Ola's compiled data term to evaluate with: cold, or warm when point.u_start is given (`data_term`)
+    J: Jacobians
+    S0: list[np.ndarray] | None = None
     _cached_at: tuple[bytes, bytes | None] | None = dataclasses.field(default=None, repr=False)
     _terms: DataTermAt | None = dataclasses.field(default=None, repr=False)
+    _match_rows: tuple[sp.csr_matrix, np.ndarray] | None = dataclasses.field(default=None, repr=False)
 
     @property
     def field(self) -> bool:
@@ -82,20 +92,36 @@ class PingContext:
         here = (np.asarray(d, float).tobytes(), None if xi is None else np.asarray(xi, float).tobytes())
         if here != self._cached_at or self._terms is None:
             pb, u0 = self.problem, self.point.u_start
-            S = render(pb, d, None, xi if self.field else None)
-            F = data_term(pb, warm=u0 is not None)  # Ola's, lru_cached per problem
+            S = [np.asarray(s) for s in render(pb, d, None, xi if self.field else None)]
             u0_list = None if u0 is None else [jnp.asarray(x) for x in u0]
-            (_, u_hats), gS = jax.value_and_grad(F, has_aux=True)([jnp.asarray(s) for s in S], u0_list)
-            self._terms = DataTermAt([np.asarray(s) for s in S],
-                                    [np.asarray(x) for x in u_hats],
-                                    [np.asarray(g) for g in gS])
+            (_, u_hats), gS = jax.value_and_grad(self.term, has_aux=True)([jnp.asarray(s) for s in S], u0_list)
+            gS = [np.asarray(g) for g in gS]
+            a = pb.ratio
+            match = match_at(pb, a, S) if a is not None and a.n_units > 0 else None
+            if match is not None:  # the match's own factors carry its part
+                gS = [g - gm for g, gm in zip(gS, match.dF_dS, strict=True)]
+            self._terms = DataTermAt(S, [np.asarray(x) for x in u_hats], gS, pb.uses(), match)
             self._cached_at = here
+            self._match_rows = None
         return self._terms
+
+    def match_rows_at(self, d: np.ndarray) -> tuple[sp.csr_matrix, np.ndarray]:
+        """Every matched cell's rows and residuals (`ratio_match.cell_rows`) at full depths d, on the context's J and S0, kept with the data term at d."""
+        terms = self.data_term_at(d, None)  # the ratio match replaces the field: no xi
+        a = self.problem.ratio
+        if a is None or terms.match is None:
+            raise ValueError("the problem has no matched cells: build no match factors")
+        if self._match_rows is None:
+            self._match_rows = cell_rows(a, self.problem.temper, terms.match, stacked_jacobian(self.J, terms.S, self.S0))
+        return self._match_rows
 
 
 def _one_ping(pb: Problem, p: int, t: int) -> Problem:
-    """The problem cut down to ping t of pass p, for `ggn.ping_weights` and `ggn.shadow_rows`."""
+    """The problem cut down to ping t of pass p, for `ggn.ping_weights`, `ggn.shadow_rows` and `data_vjp`; without the
+    ratio match, whose assignment spans all pings (the ping's scored bins come from the whole problem's `uses`)."""
     return dataclasses.replace(pb,
+                               ratio=None,
+                               ratio_gain=None,
                                poses=[pb.poses[p][t:t + 1]],
                                y=[pb.y[p][t:t + 1]],
                                labels=[pb.labels[p][t:t + 1]],
@@ -131,10 +157,9 @@ def ping_rows(ctx: PingContext,
     terms = ctx.data_term_at(d, xi)
     S, u_hat, gS = terms.S[p][t], terms.u_hat[p][t], terms.dF_dS[p][t]
     one = _one_ping(pb, p, t)
-    W, a, c = (x[0] for x in ggn.ping_weights(one, [S[None]], [u_hat[None]], one.uses())[0])  # each (2, n_bins)
-    Jp = sp.csr_matrix(sp.vstack([Jt[0], Jt[1]]))
-    if S0 is not None:
-        Jp = sp.csr_matrix(sp.diags(ggn.jacobian_scale(S, S0)) @ Jp)
+    use = [terms.uses[p][t:t + 1]]  # the whole problem's: with the ratio match, its matched bins are out
+    W, a, c = (x[0] for x in ggn.ping_weights(one, [S[None]], [u_hat[None]], use)[0])  # each (2, n_bins)
+    Jp = ping_jacobian(Jt, S, S0)
     w, a_, c_, g_ = W.ravel(), a.ravel(), c.ravel(), gS.ravel()
     side_of = np.repeat([0, 1], n_bins)
     scored = np.flatnonzero(w > 0)
@@ -221,14 +246,12 @@ class PingFactor:
                                   self.error)
 
 
-def ping_graph(ctx: PingContext,
-               J: Jacobians,
-               S0: list[np.ndarray] | None = None) -> tuple[gtsam.NonlinearFactorGraph, list[PingFactor]]:
-    """One PingFactor per ping of every pass; J[p][t][c] frozen as in `bbf.inference.loop.jacobians`."""
+def ping_graph(ctx: PingContext) -> tuple[gtsam.NonlinearFactorGraph, list[PingFactor]]:
+    """One PingFactor per ping of every pass, on the context's frozen Jacobians."""
     g, fs = gtsam.NonlinearFactorGraph(), []
     for p, poses in enumerate(ctx.problem.poses):
         for t in range(len(poses)):
-            pf = PingFactor(ctx, p, t, J[p][t], None if S0 is None else S0[p][t])
+            pf = PingFactor(ctx, p, t, ctx.J[p][t], None if ctx.S0 is None else ctx.S0[p][t])
             fs.append(pf)
             g.add(pf.factor())
     return g, fs
@@ -247,4 +270,4 @@ def insert_u(values: gtsam.Values, ctx: PingContext, u_hat: list[np.ndarray]) ->
     return values
 
 
-__all__ = ["Jacobians", "PingContext", "PingFactor", "PingRows", "DataTermAt", "insert_u", "ping_graph", "ping_rows"]
+__all__ = ["PingContext", "PingFactor", "PingRows", "DataTermAt", "insert_u", "ping_graph", "ping_rows"]

@@ -44,8 +44,8 @@ def graph_and_ola(pb: O.Problem,
     g[: lay["n"]], g[lay["beta"]: lay["beta"] + lay["n_beta"]] = gd, gb
     if field:
         g[lay["xi"]: lay["xi"] + lay["n"]] = det["grad_xi"]
-    ctx = PingContext(pb, LinearizationPoint(np.asarray(d, float), np.asarray(xi, float) if field else None))
-    graph, _ = ping_graph(ctx, J)
+    ctx = PingContext(pb, LinearizationPoint(np.asarray(d, float), np.asarray(xi, float) if field else None), O.data_term(pb), J)
+    graph, _ = ping_graph(ctx)
     graph.push_back(prior_graph(pb.prior))
     vals = insert_per_vertex(gtsam.Values(), d)
     vals.insert(B(0), beta)
