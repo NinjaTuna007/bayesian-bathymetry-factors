@@ -81,6 +81,11 @@ def _tau2(rho: float, sigma: float, alpha: int) -> float:
 tau2 = _tau2  # public name: :math:`\tau^2(\rho, \sigma, \alpha)` of the module docstring
 
 
+def slope_weight(grad2: np.ndarray | float, nu: float, s: float) -> np.ndarray | float:
+    r"""IRLS weight :math:`(\nu + 2) / ((\nu + 2) s^2 + \lVert \nabla u_f \rVert^2)` of the Student-t slope factor at squared face gradients grad2."""
+    return (nu + 2) / ((nu + 2) * s**2 + grad2)
+
+
 def precision(mesh: Mesh, rho: float, sigma: float, alpha: int = 2) -> sp.csc_matrix:
     r"""Sparse precision :math:`\Lambda(\rho, \sigma)` of the Matérn part, SPDE order :math:`\alpha \in \{2, 3\}`."""
     if alpha not in (2, 3):
@@ -201,6 +206,8 @@ class Prior:
         m = len(self.mesh.triangles)
         return np.ones(m) if self.slope_faces is None else np.asarray(self.slope_faces, dtype=float).reshape(m)
 
+    face_mask = _face_mask  # public name
+
     @cached_property
     def Lambda_matern(self) -> sp.csc_matrix:
         r"""The Matérn part of the precision alone."""
@@ -229,10 +236,7 @@ class Prior:
         return Gx @ u, Gy @ u
 
     def _slope_weights(self, gx, gy):
-        nu, s = self.slope_nu, self.slope
-        return self._face_mask() * (nu + 2) / ((nu + 2) * s**2 + gx**2 + gy**2)
-
-    slope_weights = _slope_weights  # public name
+        return self._face_mask() * slope_weight(gx**2 + gy**2, self.slope_nu, self.slope)
 
     def at(self, d: np.ndarray, beta: np.ndarray) -> Self:
         r"""This prior with the heavy-tailed slope factor's curvature taken at (d, :math:`\beta`); itself otherwise."""
