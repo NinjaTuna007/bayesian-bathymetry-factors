@@ -120,7 +120,7 @@ def predicted_gain(H, g, delta, lay: dict) -> float:
 
 def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_depths: bool = False,
                  max_iter: int = 10, tol: float = 1e-5, lam: float = 1e-3, max_tries: int = 10, relin=None,
-                 coarse: float | None = None, reassign=None, log=print):
+                 coarse=None, reassign=None, log=print):
     r"""Ascend :math:`\ell` from (d, :math:`\beta`, :math:`\psi`, :math:`\xi`); returns (d, :math:`\beta`, :math:`\psi`, :math:`\xi`, history).
 
     J: per-ping-side Jacobians J[p][t][c], taken at the start (with the :math:`\xi` columns
@@ -129,7 +129,8 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
     (d, :math:`\beta`) where they are and fit the rest, e.g. the reflectivity a seabed implies.
     relin: a function (d, :math:`\psi`, :math:`\xi`) returning (J, Jb) there, called after every accepted
     step; without it J and Jb stay frozen for the whole loop.
-    coarse: grid spacing (m) of a coarse step taken on every other iteration (from the first) in
+    coarse: grid spacing (m), or a sequence of spacings taken in turn (a ladder, e.g. 16, 8, 4, 2: each
+    scale of tilt gets a step of its own), of a coarse step taken on every other iteration (from the first) in
     place of the damped one (`coarse_step`): scaled so that the `COARSE_CAP_QUANTILE` quantile of
     :math:`|\Delta d|` over the vertices the data reach is at most `COARSE_MAX_STEP`, every vertex then
     clipped to it, halved up to three times until :math:`\ell` rises, and followed by the
@@ -164,7 +165,8 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
     S0 = det["S"] if field else None  # J is taken at the start: with the field its rows follow S (`ggn.assemble`)
     prior_diag = problem.prior.joint_precision().diagonal()[:n]
     psi_limit = np.tile(PSI_MAX_STEP, 2)
-    P = coarse_basis(problem.mesh, coarse) if coarse is not None and not hold_depths else None
+    # one basis per spacing: the coarse iterations go through them in turn, largest scale first
+    ladder = [] if coarse is None or hold_depths else [coarse_basis(problem.mesh, float(c)) for c in np.atleast_1d(coarse)]
     history: list[dict] = [{"ell": ell, "lam": lam, "step": 0.0, "time": 0.0}]
     log(f"  GN start: ell = {ell:.1f}")
     for it in range(max_iter):
@@ -191,7 +193,9 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
         coarse_note = ""
         dd, db, dp, dx = np.zeros(n), np.zeros(nb), np.zeros((2, 3)), np.zeros(n)
         kind = "GN"
+        P = ladder[(it // 2) % len(ladder)] if ladder else None
         if P is not None and it % 2 == 0:
+            spacing = float(np.atleast_1d(coarse)[(it // 2) % len(ladder)])
             try:
                 delta = coarse_step(H, g, P, lay)
             except CholmodNotPositiveDefiniteError:
@@ -286,7 +290,7 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
         if field:
             extra += f", xi sd {xi.std():.2f}"
         if kind == "coarse":
-            extra += f", coarse, rms dd {float(np.sqrt(np.mean(dd**2))):.3f} m{coarse_note}"
+            extra += f", coarse {spacing:g} m, rms dd {float(np.sqrt(np.mean(dd**2))):.3f} m{coarse_note}"
         if reassign is not None:
             extra += f", reassigned ({jump:+.1f})"
         log(f"  GN {it}: ell = {ell:.1f} (+{gain:.1f}, predicted +{pred:.1f}, ratio {rho:.2f}), max |dd| = {step:.3f} m, "

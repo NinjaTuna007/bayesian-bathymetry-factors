@@ -26,6 +26,13 @@ saved, so this is the per-vertex (scalar) NEES, not the joint NEES of a set of v
 "Seen" is taken at the fit's depths: where the fit is too deep its rays reach ground a real bank would hide,
 so the seen share is optimistic on wrong seabeds.
 
+With `--slopes`, a third table per run, on seen ground by band: the orientation of the seabed at two scales,
+the mesh faces (side :math:`h`) and planes fitted by least squares to the seen vertices within `PLANE_RADIUS` of
+every `PLANE_STEP`-th seen vertex. Per scale: the median slope angle :math:`\arctan\lVert\nabla d\rVert` of the truth,
+the start and the fit; the median and the 90 % quantile of the angle between the fit's and the truth's normals;
+and the rms error of the depth gradient across the nearest track (outboard) and along it. A slope does not
+depend on the level, so these separate a seabed that is tilted wrongly from one that is merely too deep.
+
 With `--figure`, a 3 x 3 figure of the first run: truth, start, fit; start, fit and (second run, if
 given) errors against the truth; fit minus start, the seen mask and the Laplace sd.
 """
@@ -44,6 +51,7 @@ from bbf.io import load_depths
 from run_map import tracks_of
 
 REF_RADIUS, REF_MIN = 0.6, 3
+PLANE_RADIUS, PLANE_STEP, PLANE_MIN = 2.5, 7, 12  # planes over 5 m, on every 7th seen vertex, from at least 12 vertices
 BANDS = ((0, 5), (5, 10), (10, 20), (20, 30), (30, 40), (40, 50))
 
 
@@ -59,6 +67,57 @@ def reference_on_mesh(points: np.ndarray, mesh) -> np.ndarray:
     n = np.bincount(near[ok], minlength=len(v))
     s = np.bincount(near[ok], mesh.z_ref - points[ok, 2], minlength=len(v))
     return np.where(n >= REF_MIN, s / np.maximum(n, 1), np.nan)
+
+
+def normal_angle(ga: np.ndarray, gb: np.ndarray) -> np.ndarray:
+    r"""Angle (deg) between the upward normals :math:`(\nabla d, 1)` of gradients ga, gb (m, 2)."""
+    na = np.column_stack([ga, np.ones(len(ga))])
+    nb = np.column_stack([gb, np.ones(len(gb))])
+    c = np.sum(na * nb, axis=1) / (np.linalg.norm(na, axis=1) * np.linalg.norm(nb, axis=1))
+    return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+
+def face_gradients(mesh, d: np.ndarray) -> np.ndarray:
+    """Depth gradient (m, 2) of every face."""
+    dv = np.asarray(d)[mesh.triangles]
+    return np.einsum("mij,mj->mi", mesh._grad_ops, np.stack([dv[:, 1] - dv[:, 0], dv[:, 2] - dv[:, 0]], axis=-1))
+
+
+def plane_gradients(v: np.ndarray, fields: list[np.ndarray], seen: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(centers (k,) vertex indices, gradients (len(fields), k, 2)) of planes over `PLANE_RADIUS` through the seen vertices."""
+    idx = np.flatnonzero(seen)
+    tree = KDTree(v[idx])
+    centers = idx[::PLANE_STEP]
+    keep, out = [], []
+    for c, nb in zip(centers, tree.query_ball_point(v[centers], PLANE_RADIUS)):
+        if len(nb) < PLANE_MIN:
+            continue
+        j = idx[nb]
+        A = np.column_stack([v[j] - v[c], np.ones(len(j))])
+        coef = np.linalg.lstsq(A, np.column_stack([f[j] for f in fields]), rcond=None)[0]  # (3, n_fields)
+        keep.append(c)
+        out.append(coef[:2].T)
+    return np.array(keep, dtype=int), np.swapaxes(np.array(out), 0, 1)
+
+
+def slope_table(name: str, at: np.ndarray, g_true, g_start, g_fit, tr: np.ndarray, dist: np.ndarray) -> None:
+    """Print the orientation rows of one scale: `at` (k, 2) world locations, gradients (k, 2) each, `dist` (k,) to the tracks."""
+    near = tr[KDTree(tr).query(at)[1]]
+    out = (at - near) / np.maximum(np.linalg.norm(at - near, axis=1, keepdims=True), 1e-9)  # away from the nearest track
+    along = np.column_stack([-out[:, 1], out[:, 0]])
+    ang = lambda g: np.degrees(np.arctan(np.linalg.norm(g, axis=1)))
+    err = g_fit - g_true
+    print(f"{name:8s} | n      | slope med: truth / start / fit (deg) | normal error med / q90 (deg): start, fit | "
+          "gradient error rms: across / along track")
+    for lo, hi in BANDS + ((0, 50),):
+        k = (dist >= lo) & (dist < hi)
+        if not k.any():
+            continue
+        e0, e1 = normal_angle(g_start[k], g_true[k]), normal_angle(g_fit[k], g_true[k])
+        print(f"{lo:2d}-{hi:2d} m  | {k.sum():6d} | {np.median(ang(g_true[k])):5.1f} / {np.median(ang(g_start[k])):5.1f} / "
+              f"{np.median(ang(g_fit[k])):5.1f} | {np.median(e0):5.1f} / {np.quantile(e0, 0.9):5.1f}, "
+              f"{np.median(e1):5.1f} / {np.quantile(e1, 0.9):5.1f} | "
+              f"{rms(np.sum(err[k] * out[k], axis=1)):.3f} / {rms(np.sum(err[k] * along[k], axis=1)):.3f}")
 
 
 def load_run(path: Path, fallback_seen: Path | None, n: int):
@@ -78,6 +137,7 @@ def main():
     ap.add_argument("runs", type=Path, nargs="+")
     ap.add_argument("--seen", type=Path, help="seen counts for runs without their own <stem>_seen.npz")
     ap.add_argument("--nees", action="store_true", help="also the per-vertex depth NEES and 95 %% coverage by band")
+    ap.add_argument("--slopes", action="store_true", help="also the orientation of faces and of planes over 5 m, by band")
     ap.add_argument("--figure", type=Path, nargs="?", const=True, help="write the figure (default figs/<stem>_vs_truth.png)")
     args = ap.parse_args()
 
@@ -117,6 +177,15 @@ def main():
                     cols.append(f"{e[m].mean():9.3g} / {np.median(e[m]):9.3g} / {cover[m].mean():6.1%}" if m.any()
                                 else f"{'-':>9} / {'-':>9} / {'-':>6}")
                 print(f"{lo:2d}-{hi:2d} m  | {cols[0]} | {cols[1]}")
+
+        if args.slopes:
+            ok = np.isfinite(dt)
+            fs = (seen & ok)[mesh.triangles].all(axis=1)  # faces with every vertex seen
+            cen = v[mesh.triangles[fs]].mean(axis=1)
+            gt, g0, g1 = (face_gradients(mesh, np.nan_to_num(x))[fs] for x in (dt, d0, d))
+            slope_table(f"faces {mesh.h:g} m", cen, gt, g0, g1, tr, KDTree(tr).query(cen)[0])
+            c, (gt, g0, g1) = plane_gradients(v, [np.nan_to_num(dt), d0, d], seen & ok)
+            slope_table(f"planes {2 * PLANE_RADIUS:g} m", v[c], gt, g0, g1, tr, dist[c])
 
     if args.figure:
         first = args.runs[0]

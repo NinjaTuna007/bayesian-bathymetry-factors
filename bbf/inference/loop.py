@@ -183,7 +183,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
           min_range: float = 0.0, fit_shape: bool = False, psi_held=None, mode_grid: int = 0,
           shadow_stop: bool = True, temper: float | Sequence[float] = 1.0, field_steps: int | None = None,
           kappa_std: float | None = None, far_edge: bool = False, far_extent: float = 10.0,
-          ratio: RatioMatch | None = None, coarse: float | None = None, slope_seen: bool = False,
+          ratio: RatioMatch | None = None, coarse=None, slope_seen: bool = False,
           log=print) -> dict:
     r"""Run the outer loop from (d0, beta0); returns depths, trend, reflectivity, theta and history.
 

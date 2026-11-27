@@ -127,6 +127,9 @@ def main():
                     help="factor on the intensity log likelihood; several: one per round (continuation), the last repeated")
     ap.add_argument("--init", type=Path, default=None, metavar="STATE",
                     help="continue from a saved state of the same data and mesh: its depths, trend and parameters")
+    ap.add_argument("--start-from", type=Path, default=None, metavar="STATE",
+                    help="start at a saved state's depths on the same mesh (e.g. a twin's truth); the trend, the "
+                         "parameters and the levels stay this run's own")
     ap.add_argument("--bank-start", action="store_true",
                     help="raise a bank in the start where a ping's other side echoes earlier (default: the later echo alone)")
     ap.add_argument("--bank-top", type=float, default=None, metavar="M",
@@ -157,8 +160,8 @@ def main():
     ap.add_argument("--slope-everywhere", action="store_true",
                     help="apply the slope factor on every face (default: only on faces under a scored bin, "
                          "so that unseen seabed is left to the Matern field and stays uncertain)")
-    ap.add_argument("--coarse", type=float, default=None, metavar="M",
-                    help="alternate the damped step with an undamped step on a depth grid of this spacing (m): moves large scales")
+    ap.add_argument("--coarse", type=float, nargs="+", default=None, metavar="M",
+                    help="alternate the damped step with an undamped step on a depth grid of this spacing (m): moves large scales; several: taken in turn")
     ap.add_argument("--xi-from", type=Path, metavar="STATE.npz",
                     help="start the reflectivity at this saved state's field and take it as the prior mean "
                          "(with a small --sigma-xi: the field held, e.g. at a synthetic truth)")
@@ -259,6 +262,11 @@ def main():
     d = I.depths_from_points(mesh, pts, prior_of(beta))
     log(f"first-echo start: {n_nadir} points below the tracks and {len(pts) - n_nadir} on banks, trend {np.round(beta, 3)}, "
         f"depth {np.percentile(d, 5):.1f}..{np.percentile(d, 95):.1f} m")
+    if args.start_from is not None:  # the depths alone: is a given seabed a fixed point of the fit
+        mesh0, d0, _ = load_depths(args.start_from)
+        assert (mesh0.n_rows, mesh0.n_cols, mesh0.h) == (mesh.n_rows, mesh.n_cols, mesh.h), "--start-from: another mesh"
+        d = np.asarray(d0, dtype=float)
+        log(f"start depths from {args.start_from}: {np.percentile(d, 5):.1f}..{np.percentile(d, 95):.1f} m")
     shape, eps = None, None
     if args.init is not None:  # continue a saved run: its depths, trend, and the parameters of its last level
         mesh0, d0, ex = load_depths(args.init)
