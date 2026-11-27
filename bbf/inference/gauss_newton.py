@@ -44,6 +44,7 @@ shapes let the factor widen itself (`bbf.match.ratio`). Its rows have no :math:`
 :math:`H_{uu}` stays diagonal and the elimination of :math:`u` in :math:`m(\delta)` above holds as it is.
 """
 import time
+from collections.abc import Callable
 
 import numpy as np
 import scipy.sparse as sp
@@ -106,6 +107,43 @@ def coarse_step(H, g, P, lay: dict, ridge: float = 1e-6) -> np.ndarray:
     delta[:n] = P @ q[:m]
     delta[ib:ip] = q[m:]
     return delta
+
+
+COARSE_TRIES = 4  # tries of a coarse step, halved after each that does not ascend
+
+
+def cap_coarse_step(delta: np.ndarray, depths: np.ndarray, reach: np.ndarray) -> tuple[np.ndarray, str]:
+    r"""The coarse step delta scaled so the `COARSE_CAP_QUANTILE` quantile of its :math:`|\Delta d|` (entries `depths`) over the
+    reached vertices (reach, a mask over `depths`) is at most `COARSE_MAX_STEP`, every depth then clipped to it; and a note for the log.
+
+    The cap is a high quantile over the vertices the data reach, not their maximum: a few barely reached
+    vertices ask for far more than the rest, and scaling the whole step by them held the coarse move to
+    centimeters (twinratio2: max 2 m, rms 0.03-0.08 m); they are clipped instead.
+    """
+    delta = delta.copy()
+    a = np.abs(delta[depths][reach]) if reach.any() else np.abs(delta[depths])
+    q50, big, top = np.quantile(a, 0.5), np.quantile(a, COARSE_CAP_QUANTILE), float(a.max())
+    delta *= min(1.0, COARSE_MAX_STEP / max(big, 1e-12))
+    clipped = int(np.sum(np.abs(delta[depths]) > COARSE_MAX_STEP))
+    delta[depths] = np.clip(delta[depths], -COARSE_MAX_STEP, COARSE_MAX_STEP)
+    note = f", raw |dd| median {q50:.2f} / q{COARSE_CAP_QUANTILE * 100:.0f} {big:.2f} / max {top:.2f} m, {clipped} clipped"
+    return delta, note
+
+
+def halve_until_ascent(delta: np.ndarray,
+                       ell: float,
+                       trial_of: Callable[[np.ndarray], tuple[float, float]]) -> tuple[np.ndarray | None, float, float]:
+    r"""Try delta, halving it up to `COARSE_TRIES` times, until :math:`\ell` rises: (the step or None, its value, its predicted gain).
+
+    trial_of(step) returns (the log posterior at the step, the gain the quadratic model predicts for it).
+    """
+    new, pred = ell, 0.0
+    for _ in range(COARSE_TRIES):
+        new, pred = trial_of(delta)
+        if np.isfinite(new) and new > ell:
+            return delta, new, pred
+        delta = 0.5 * delta
+    return None, new, pred
 
 
 def predicted_gain(H, g, delta, lay: dict) -> float:
@@ -197,25 +235,17 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
             except CholmodNotPositiveDefiniteError:
                 delta = None
             if delta is not None:
-                # the cap is a high quantile over the vertices the data reach, not their maximum: a few barely
-                # reached vertices ask for far more than the rest, and scaling the whole step by them held the
-                # coarse move to centimeters (twinratio2: max 2 m, rms 0.03-0.08 m); they are clipped instead
-                a = np.abs(delta[:n][reach]) if reach.any() else np.abs(delta[:n])
-                q50, big, top = np.quantile(a, 0.5), np.quantile(a, COARSE_CAP_QUANTILE), float(a.max())
-                delta *= min(1.0, COARSE_MAX_STEP / max(big, 1e-12))
-                clipped = int(np.sum(np.abs(delta[:n]) > COARSE_MAX_STEP))
-                delta[:n] = np.clip(delta[:n], -COARSE_MAX_STEP, COARSE_MAX_STEP)
-                coarse_note = (f", raw |dd| median {q50:.2f} / q{COARSE_CAP_QUANTILE * 100:.0f} {big:.2f} / max {top:.2f} m, "
-                               f"{clipped} clipped")
-                for _ in range(4):
-                    pred = predicted_gain(H, g, delta, lay)
-                    new = value(problem, d + delta[:n], beta + delta[ib:ib + nb], Fw, u0=det["u"], psi=psi, keep=trial, xi=xi,
-                                     footprints=reassign is not None)
-                    if np.isfinite(new) and new > ell:
-                        accepted, kind = True, "coarse"
-                        dd, db = delta[:n], delta[ib:ib + nb]
-                        break
-                    delta *= 0.5
+                delta, coarse_note = cap_coarse_step(delta, np.arange(n), reach)
+
+                def trial_of(step):
+                    return (value(problem, d + step[:n], beta + step[ib:ib + nb], Fw, u0=det["u"], psi=psi, keep=trial,
+                                  xi=xi, footprints=reassign is not None),
+                            predicted_gain(H, g, step, lay))
+
+                step, new, pred = halve_until_ascent(delta, ell, trial_of)
+                if step is not None:
+                    accepted, kind = True, "coarse"
+                    dd, db = step[:n], step[ib:ib + nb]
         used_lam = lam
         tries = 0  # rejected steps; raising lambda into the limits does not count
         for _ in range(6 * max_tries):
