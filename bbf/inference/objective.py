@@ -411,6 +411,13 @@ def ratio_gains(problem: Problem, S, psi=None) -> list[np.ndarray]:
     return out
 
 
+def ratio_gains_used(problem: Problem, S: list[np.ndarray], psi: np.ndarray | None = None) -> list[np.ndarray]:
+    """Per pass (n, 2): the gains the ratio match uses at the render S: the held ones (`Problem.ratio_gain`), else their modes (`ratio_gains`)."""
+    if problem.ratio_gain is not None:
+        return [np.asarray(g, dtype=float) for g in problem.ratio_gain]
+    return ratio_gains(problem, S, psi)
+
+
 def ratio_means(problem: Problem, S, gains, psi=None) -> list[np.ndarray]:
     r"""Per pass (n, 2, B): the predicted means :math:`\bar I_b` the ratio match sees, at the render S and gains (n, 2) per pass.
 
@@ -490,10 +497,7 @@ def value_and_grad(problem: Problem, d, beta, F=None, u0=None, psi=None, S=None,
     lp_fr, g_fr, fr = _first_return(problem, d)
     lp_hz, g_hz, hz = _horizon(problem, d)
     value = float(val) + problem.prior.log_density(np.asarray(d), np.asarray(beta)) + lp_psi + lp_xi + lp_fr + lp_hz
-    u_ratio = None
-    if problem.ratio is not None:  # the ratio match's gains: the held ones, else their modes at this render
-        u_ratio = ([np.asarray(g, dtype=float) for g in problem.ratio_gain] if problem.ratio_gain is not None
-                   else ratio_gains(problem, S, psi))
+    u_ratio = ratio_gains_used(problem, S, psi) if problem.ratio is not None else None
     details = {"S": S, "u": [np.asarray(u) for u in u_hats], "u_ratio": u_ratio, "data": float(val), "grad_d_data": grad_d,
                "grad_psi": np.asarray(g_psi_F) + g_psi_S + g_psi_prior, "grad_xi": g_xi_S + g_xi_prior,
                "first_return": fr, "first_return_value": lp_fr, "horizon": hz, "horizon_value": lp_hz}
