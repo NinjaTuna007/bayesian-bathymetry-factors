@@ -164,8 +164,8 @@ def main():
                   f"{rms((d0 - dt)[s]):5.2f} -> {rms((d - dt)[s]):5.2f} ({np.median(np.abs(d - dt)[s]):.2f}) | "
                   f"{rms((d0 - dt)[u]):5.2f} -> {rms((d - dt)[u]):5.2f} | {np.median(sd[s]):.2f} / {sd_u}")
         s = (dist < 50) & seen
-        print(f"all seen < 50 m: {rms((d0 - dt)[s]):.2f} -> {rms((d - dt)[s]):.2f} m rms; "
-              f"error removed {1 - rms((d - dt)[s]) / rms((d0 - dt)[s]):.0%}")
+        r0, r1 = rms((d0 - dt)[s]), rms((d - dt)[s])
+        print(f"all seen < 50 m: {r0:.2f} -> {r1:.2f} m rms" + (f"; error removed {1 - r1 / r0:.0%}" if r0 > 0 else ""))
         if args.nees:
             e = (d - dt) ** 2 / sd**2
             cover = np.abs(d - dt) <= 1.96 * sd
