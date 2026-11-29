@@ -36,6 +36,7 @@ background law in range and transmit power :math:`o` (`bbf.ping.factor.backgroun
 ping-side's gain :math:`u` held for the round (`Problem.ratio_gain`, `ratio_gains`). The field
 and the ratio match are two ways of matching the passes; a problem takes one of them.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache, cached_property, lru_cache
 
@@ -203,6 +204,18 @@ def _beam_jvp_jit(key: tuple):
     return jax.jit(chunk_jvp)
 
 
+@cache
+def _pose_jvp_jit(key: tuple) -> Callable[[jax.Array, jax.Array, jax.Array, jax.Array], jax.Array]:
+    def chunk_jvp(d: jax.Array, poses: jax.Array, psi: jax.Array, xi: jax.Array) -> jax.Array:
+        # each ping's S depends only on its own pose, so one tangent per component covers the chunk
+        cols = []
+        for k in range(poses.shape[-1]):
+            t = jnp.zeros_like(poses).at[:, k].set(1.0)
+            cols.append(jax.jvp(lambda x: _render_chunk(key, d, x, psi, xi), (poses,), (t,))[1])
+        return jnp.stack(cols, axis=-1)
+    return jax.jit(chunk_jvp)
+
+
 def _psi(problem: Problem, psi):
     return jnp.asarray(psi_of(problem.theta) if psi is None else psi, dtype=float)
 
@@ -257,6 +270,20 @@ def beam_jacobian(problem: Problem, d, psi=None, xi=None) -> list[np.ndarray]:
         for idx, padded in _chunks(len(poses), pb.chunk):
             Jb[idx] = np.asarray(f(d, jnp.asarray(poses[padded]), psi, xi))[: len(idx)]
         out.append(Jb)
+    return out
+
+
+def pose_jacobians(problem: Problem, d, psi=None, xi=None) -> list[np.ndarray]:
+    r"""Per pass (n, 2, B, 6): :math:`\partial S / \partial x_t` of each ping's render in its own pose (x, y, z in m; roll, pitch, yaw in rad)."""
+    pb = problem
+    f = _pose_jvp_jit(_key(pb))
+    d, psi, xi = jnp.asarray(d), _psi(pb, psi), _xi(pb, xi)
+    out = []
+    for poses in pb.poses:
+        dS_dx = np.zeros((len(poses), 2, pb.n_bins, poses.shape[1]))
+        for idx, padded in _chunks(len(poses), pb.chunk):
+            dS_dx[idx] = np.asarray(f(d, jnp.asarray(poses[padded]), psi, xi))[: len(idx)]
+        out.append(dS_dx)
     return out
 
 
