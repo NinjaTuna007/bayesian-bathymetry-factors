@@ -10,9 +10,14 @@ on all or on the seen faces, reflectivity prior, ping factor with the shadow ter
 first-return, horizon, and one factor per matched cell of the ratio match), and Ola's inner Gauss-Newton
 loop (with his coarse step and per-step reassignment) and Laplace step run on the GTSAM graph
 (`bbf_gtsam/gauss_newton.py`, the graph in `bbf_gtsam/posterior.py`).
-35 tests in `tests_gtsam/` pass; inside Ola's full `infer` outer loop on his synthetic scene, with all
-those switches on, the GTSAM driver gives his result to 1e-13 (see "Order of work", 4 and 5). Not ported:
-free sonar parameters `psi`, pose keys. Nothing here replaces `bbf/`; the port calls it.
+39 tests in `tests_gtsam/` pass; inside Ola's full `infer` outer loop on his synthetic scene, with all
+those switches on, the GTSAM driver gives his result to 1e-13 (see "Order of work", 4 and 5). The paper's
+navigation term (eq. consider_covariance, `bbf_gtsam/navigation.py`), which Ola's code does not have, is
+built on the same graph: each factor's rows in the poses (`bbf_gtsam/pose_rows.py`), C, and the per-key
+standard deviation of the term; checked against finite differences of Ola's render, first-return range and
+exact gradient (not the horizon factor, which raises), not yet run on survey data. Not ported: free sonar
+parameters `psi`, poses as graph variables (the joint estimate is not specified in the paper yet).
+Nothing here replaces `bbf/`; the port calls it.
 
 ## Goal and ground rules
 
@@ -291,3 +296,4 @@ Small and additive, so Ola can take them; his suite passes with them. Existing c
 | `bbf/inference/objective.py` | `ratio_gains_used` (new) | the gains the ratio match uses at a render (the held ones, else their modes), out of `value_and_grad`, which calls it |
 | `bbf/inference/gauss_newton.py` | `cap_coarse_step`, `halve_until_ascent`, `COARSE_TRIES` (new) | the coarse step's quantile cap and clip, and its halving until `ell` rises, out of `gauss_newton`, which calls them |
 | `bbf/prior/spde.py` | `Prior.face_mask` (new) | public alias of `_face_mask` |
+| `bbf/inference/objective.py` | `pose_jacobians` (new) | each ping's render in its own pose, `dS/dx` per pass (n, 2, B, 6), forward mode as `beam_jacobian`; for the navigation term (`bbf_gtsam/navigation.py`) |

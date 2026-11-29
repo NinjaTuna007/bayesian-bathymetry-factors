@@ -5,6 +5,9 @@ import gtsam
 import numpy as np
 
 
+POSE_DIM = 6  # a pose's components (x, y, z, roll, pitch, yaw), as Ola's `bbf.ping.geometry.pose_frame` reads them
+
+
 def D(i: int) -> int:
     """Depth of vertex i (Vector1)."""
     return gtsam.symbol("d", i)

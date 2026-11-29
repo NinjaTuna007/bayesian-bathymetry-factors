@@ -40,7 +40,7 @@ from bbf.inference.objective import DataTerm, Problem, data_vjp, render
 
 from bbf_gtsam.depth_rows import cap_residuals
 from bbf_gtsam.jacobians import Jacobians, ping_jacobian, stacked_jacobian
-from bbf_gtsam.keys import D, LinearizationPoint, R, U
+from bbf_gtsam.keys import D, POSE_DIM, LinearizationPoint, R, U
 from bbf_gtsam.ratio_match import MatchAt, cell_rows, match_at
 
 
@@ -131,13 +131,15 @@ def _one_ping(pb: Problem, p: int, t: int) -> Problem:
 
 @dataclass(frozen=True)
 class PingRows:
-    """One ping's rows at a point: field rows (m, nf), u rows (m, 2), residuals (m,), and Ola's u_hat (2,), S (2, B), dF/dS (2, B)."""
+    """One ping's rows at a point: field rows (m, nf), u rows (m, 2), residuals (m,), Ola's u_hat (2,), S (2, B), dF/dS (2, B),
+    and the same rows in the ping's pose (m, 6) when `ping_rows` is given dS/dx (None otherwise)."""
     A_field: sp.csr_matrix
     A_u: np.ndarray
     r: np.ndarray
     u_hat: np.ndarray
     S: np.ndarray
     dF_dS: np.ndarray
+    A_pose: np.ndarray | None = None
 
 
 def ping_rows(ctx: PingContext,
@@ -146,11 +148,14 @@ def ping_rows(ctx: PingContext,
               Jt: list[sp.csr_matrix],
               d: np.ndarray,
               xi: np.ndarray | None = None,
-              S0: np.ndarray | None = None) -> PingRows:
+              S0: np.ndarray | None = None,
+              dS_dx: np.ndarray | None = None) -> PingRows:
     r"""Rows and residuals of ping (p, t) at (d, :math:`\xi`), over the field columns and its two u's.
 
     Jt: the frozen Jacobians of its two sides, (B, nf) each. S0: the render Jt was taken at; with it
-    the rows are rescaled by :math:`S/S_0`, as `ggn.assemble` does.
+    the rows are rescaled by :math:`S/S_0`, as `ggn.assemble` does. dS_dx: the render's derivative in
+    the ping's pose at this point, (2, B, 6) (`objective.pose_jacobians`); with it the rows are also
+    returned in the pose (`PingRows.A_pose`), the same weights on dS/dx in place of J.
     """
     pb = ctx.problem
     n_bins = pb.n_bins
@@ -165,6 +170,8 @@ def ping_rows(ctx: PingContext,
     scored = np.flatnonzero(w > 0)
     sw = np.sqrt(w[scored])
     A_f = [sp.diags(sw * a_[scored]) @ Jp[scored]]
+    dS_dx_bins = None if dS_dx is None else np.asarray(dS_dx).reshape(2 * n_bins, POSE_DIM)  # bins as Jp's rows
+    A_pose = None if dS_dx_bins is None else [(sw * a_[scored])[:, None] * dS_dx_bins[scored]]
     A_u = [np.zeros((len(scored), 2))]
     A_u[0][np.arange(len(scored)), side_of[scored]] = sw * c_[scored]
     # a bin the spike component explains has next to no Fisher weight but a gradient: its pseudo-
@@ -177,6 +184,8 @@ def ping_rows(ctx: PingContext,
     A_f.append(sp.csr_matrix((2, Jp.shape[1])))
     A_u.append(np.diag(1.0 / std))
     r.append(ru)
+    if A_pose is not None:
+        A_pose.append(np.zeros((2, POSE_DIM)))  # u's prior does not see the pose
     # with the horizon factor the data term leaves the dark-block shadow term out (objective.py:223), and
     # so does `ggn.assemble` (ggn.py:169); without it, one row per block (`ggn.shadow_blocks`): residual
     # 1 on the dark ones, 0 on the lit (empty) ones
@@ -186,7 +195,15 @@ def ping_rows(ctx: PingContext,
         A_f.append(agg @ Jp)
         A_u.append(np.zeros((agg.shape[0], 2)))
         r.append((agg.getnnz(axis=1) > 0).astype(float))
-    return PingRows(sp.csr_matrix(sp.vstack(A_f)), np.vstack(A_u), np.concatenate(r), u_hat, S, gS)
+        if A_pose is not None:
+            A_pose.append(agg @ dS_dx_bins)
+    return PingRows(sp.csr_matrix(sp.vstack(A_f)),
+                    np.vstack(A_u),
+                    np.concatenate(r),
+                    u_hat,
+                    S,
+                    gS,
+                    None if A_pose is None else np.vstack(A_pose))
 
 
 class PingFactor:
