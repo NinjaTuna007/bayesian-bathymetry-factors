@@ -4,7 +4,8 @@ r"""Score the seabed slopes of runs against planes fitted to the 3DSS points, wi
 Usage: python scripts/slope_eval.py REFERENCE.npz PASSES.npz RUN.npz [RUN.npz ...] [--windows 1 5 10] [--samples 300]
 
 REFERENCE.npz is written by `scripts/reference_3dss.py` (world points ``xyz`` with ``pass``), evaluation only.
-The plane is tiled into square windows of side :math:`W`. In each window a plane
+The plane is tiled into windows of whole mesh triangles: equilateral triangles of side :math:`W` on the mesh
+lattice (`triangle_windows`). In each window a plane
 :math:`d = a + g^\top (q - \bar q)` is fitted by least squares to the 3DSS depths
 :math:`d_p = z_\mathrm{ref} - z_p` (two passes: points further than `TRIM` robust sds from the first plane are
 dropped). A window is kept with at least `MIN_POINTS` points whose positions spread over at least
@@ -12,9 +13,8 @@ dropped). A window is kept with at least `MIN_POINTS` points whose positions spr
 :math:`g = \sum_p w_p d_p` with :math:`w_p = S^{-1}(q_p - \bar q)`, :math:`S = \sum_p (q_p - \bar q)(q_p - \bar q)^\top`,
 and its covariance :math:`R = \hat\sigma^2 S^{-1}` from the residual variance :math:`\hat\sigma^2`.
 
-The run's gradient in a window is the same least-squares fit to the run's seabed at the same points,
-:math:`g_\mathrm{fit} = \sum_p w_p\, d(q_p) = G\,d`, linear in the vertex depths through the barycentric
-weights; so its posterior covariance is :math:`\Sigma = G H^{-1} G^\top`, estimated from samples of
+The run's gradient in a window is the mean of the constant gradients of its mesh faces that hold reference
+points, :math:`g_\mathrm{fit} = G\,d`, linear in the vertex depths; so its posterior covariance is :math:`\Sigma = G H^{-1} G^\top`, estimated from samples of
 :math:`\mathcal N(0, H^{-1})` with the run's saved Laplace precision ``<stem>_H.npz`` (``infer.py --save-precision``).
 
 Per window size and band of distance to the nearest track, on seen windows (at least half the points over
@@ -41,12 +41,15 @@ import scipy.sparse as sp
 from scipy.spatial import KDTree
 
 from bbf import mesh as M
+from bbf.mesh.lattice import ROW
+from sksparse.cholmod import cho_factor
+
 from bbf.inference.laplace import sample_precision
 from bbf.io import load_depths
 from run_map import tracks_of
 
 BANDS = ((0, 5), (5, 10), (10, 20), (20, 30), (30, 40), (40, 50))
-MIN_POINTS, MIN_SPREAD, TRIM = 12, 0.2, 3.0
+MIN_POINTS, MIN_SPREAD, TRIM = 12, 0.1, 3.0  # spread: sd along the narrow axis over W (triangle windows)
 CHI2_2, CHI2_1, CHI2_2_MEDIAN = 5.991, 3.841, 1.386
 
 
@@ -78,6 +81,41 @@ def window_fit(q: np.ndarray, d: np.ndarray, key: np.ndarray, W: float):
         use = use & ok[idx] & (np.abs(r) <= TRIM * np.sqrt(s2[idx]) + 1e-3)
     w = np.where(use[:, None], np.einsum("mab,mb->ma", Si[idx], x), 0.0)
     return keys, mq, g, Si, s2, n, ok, np.nan_to_num(w), idx
+
+
+def triangle_windows(mesh, q: np.ndarray, W: float) -> np.ndarray:
+    r"""Window key (m,) of local points q: the equilateral triangle of side `W` (a multiple of the mesh side) on the
+    mesh lattice that holds the mesh triangle under the point; such a window is a union of whole mesh triangles.
+    Points off the mesh get -1. Keys are non-negative otherwise, so key * 16 + pass is unique."""
+    m = int(round(W / mesh.h))
+    tri, _, inside = (np.asarray(a) for a in M.locate(mesh, q))
+    c = np.asarray(mesh.vertices)[np.asarray(mesh.triangles)[tri]].mean(axis=1)  # centroid of the mesh triangle
+    b = (c[:, 1] - mesh.y0) / (ROW * mesh.h)  # skew lattice coordinates, as in `bbf.mesh.locate`
+    a = (c[:, 0] - mesh.x0) / mesh.h - b / 2
+    A, B = a / m, b / m
+    i, j = np.floor(A).astype(np.int64), np.floor(B).astype(np.int64)
+    up = ((A - i) + (B - j) >= 1).astype(np.int64)
+    i, j = i - i[inside].min(), j - j[inside].min()
+    return np.where(inside, (i * 1_000_003 + j) * 2 + up, -1)
+
+
+def face_mean_operator(mesh, q: np.ndarray, idx: np.ndarray, k: int) -> sp.csr_matrix:
+    r"""G (2k, n): mean gradient :math:`\nabla d(\triangle)` of the mesh faces that hold reference points, per window;
+    row 2i + j is component j of window i. The face gradient is constant per face and linear in its three depths."""
+    tri, _, inside = (np.asarray(a) for a in M.locate(mesh, q))
+    pair = np.unique(np.stack([idx[inside], tri[inside]], axis=1), axis=0)  # (window, face), each face once
+    win, face = pair[:, 0], pair[:, 1]
+    count = np.bincount(win, minlength=k).astype(float)
+    ops = np.asarray(mesh._grad_ops)[face]  # gradient = ops[:, :, 0] (d1 - d0) + ops[:, :, 1] (d2 - d0)
+    vert = np.asarray(mesh.triangles)[face]
+    coef = {0: -(ops[:, :, 0] + ops[:, :, 1]), 1: ops[:, :, 0], 2: ops[:, :, 1]}
+    rows, cols, vals = [], [], []
+    for j in (0, 1):
+        for c in range(3):
+            rows.append(2 * win + j)
+            cols.append(vert[:, c])
+            vals.append(coef[c][:, j] / count[win])
+    return sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(2 * k, mesh.n_vertices))
 
 
 def gradient_operator(mesh, q: np.ndarray, w: np.ndarray, idx: np.ndarray, k: int) -> sp.csr_matrix:
@@ -117,9 +155,11 @@ def track_frame(tracks: list[np.ndarray], at: np.ndarray):
     """Distance (k,) to the nearest track point and the unit along-track direction (k, 2) there."""
     pts = np.concatenate(tracks)
     dirs = np.concatenate([np.gradient(t, axis=0) for t in tracks])
-    dirs /= np.maximum(np.linalg.norm(dirs, axis=1, keepdims=True), 1e-9)
-    dist, i = KDTree(pts).query(at)
-    return dist, dirs[i]
+    norm = np.linalg.norm(dirs, axis=1)
+    moving = norm > 1e-3  # a stationary ping has no direction: take the direction of the nearest moving one
+    dirs = dirs[moving] / norm[moving, None]
+    dist = KDTree(pts).query(at)[0]
+    return dist, dirs[KDTree(pts[moving]).query(at)[1]]
 
 
 def posterior_cov(path: Path, G: sp.csr_matrix, n: int, samples: int, rng=0) -> np.ndarray | None:
@@ -136,14 +176,44 @@ def posterior_cov(path: Path, G: sp.csr_matrix, n: int, samples: int, rng=0) -> 
     return np.einsum("kas,kbs->kab", Y, Y) / samples
 
 
+_FACTORS: dict = {}
+
+
+def joint_across(path: Path, B: sp.csr_matrix, e: np.ndarray, r: np.ndarray, n: int, chunk: int = 256) -> float | None:
+    r"""Joint NEES :math:`e^\top (B H^{-1} B^\top + \mathrm{diag}\, r)^{-1} e` of the across-track slope errors e (k,)
+    of k windows, B (k, n) the across-track gradient operator on the depths, r (k,) the reference variances;
+    None without the run's `<stem>_H.npz`. :math:`B H^{-1} B^\top` is built column block by column block from
+    sparse Cholesky solves."""
+    f = path.with_name(f"{path.stem}_H.npz")
+    if not f.exists():
+        return None
+    if f not in _FACTORS:  # one factorization per run
+        z = np.load(f)
+        H = sp.csr_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
+        H = H[z["free"]][:, z["free"]]
+        _FACTORS[f] = (cho_factor(sp.csc_matrix(H)), H.shape[0])
+    F, N = _FACTORS[f]
+    Bp = sp.hstack([B, sp.csr_matrix((B.shape[0], N - n))]).tocsr()  # depths are the first n unknowns
+    k = B.shape[0]
+    S = np.empty((k, k))
+    for i in range(0, k, chunk):
+        X = F.solve(Bp[i:i + chunk].T.toarray())
+        S[:, i:i + chunk] = Bp @ X
+    S = 0.5 * (S + S.T) + np.diag(r)
+    return float(e @ np.linalg.solve(S, e))
+
+
 def main():
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("reference", type=Path)
     ap.add_argument("passes", type=Path)
     ap.add_argument("runs", type=Path, nargs="+")
-    ap.add_argument("--windows", type=float, nargs="+", default=[1.0, 5.0, 10.0])
+    ap.add_argument("--windows", type=float, nargs="+", default=[1.0, 5.0, 10.0],
+                    help="window sides (m), multiples of the mesh side")
     ap.add_argument("--samples", type=int, default=300)
     ap.add_argument("--max-dist", type=float, default=50.0)
+    ap.add_argument("--all-only", action="store_true", help="only the row over all distances, not the bands")
+    ap.add_argument("--joint", action="store_true", help="also the joint across-track slope NEES per band (sparse solves)")
     args = ap.parse_args()
 
     ref = np.load(args.reference)
@@ -157,12 +227,12 @@ def main():
     print(f"{args.reference}: {near.sum()} points within {args.max_dist + 10:g} m of the tracks")
 
     for W in args.windows:
-        cell = np.floor(q / W).astype(np.int64)
-        cell -= cell.min(axis=0)
-        key = cell[:, 0] * 1_000_003 + cell[:, 1]  # non-negative, so key * 16 + pass is unique
+        key = triangle_windows(mesh, q, W)
+        on = key >= 0
+        q, dref, pas, key = q[on], dref[on], pas[on], key[on]
         keys, mq, g, Si, s2, n, ok, w, idx = window_fit(q, dref, key, W)
         R = s2[:, None, None] * Si
-        G = gradient_operator(mesh, q, w, idx, len(keys))
+        G = face_mean_operator(mesh, q, idx, len(keys))
         at = mq + np.asarray(mesh.origin)
         dist, along = track_frame(tracks, at)
         across = np.column_stack([-along[:, 1], along[:, 0]])
@@ -177,12 +247,12 @@ def main():
         rows = []
         for a in range(int(pas.max()) + 1):
             for b in range(a + 1, int(pas.max()) + 1):
-                ia = {k: i for i, k in enumerate(kp) if k % 16 == a and okp[i]}
-                ib = {k: i for i, k in enumerate(kp) if k % 16 == b and okp[i]}
-                common = [(ia[x * 16 + a], ib[x * 16 + b]) for x in set(win) if x * 16 + a in ia and x * 16 + b in ib]
-                if not common:
+                sa = np.flatnonzero((kp % 16 == a) & okp)
+                sb = np.flatnonzero((kp % 16 == b) & okp)
+                _, ja, jb = np.intersect1d(win[sa], win[sb], assume_unique=True, return_indices=True)
+                if len(ja) == 0:
                     continue
-                ca, cb = np.array(common).T
+                ca, cb = sa[ja], sb[jb]
                 Rp = s2p[ca, None, None] * Sip[ca] + s2p[cb, None, None] * Sip[cb]
                 rows.append((normal_angle(gp[ca], gp[cb]), nees(gp[ca] - gp[cb], Rp)))
         if rows:
@@ -214,7 +284,7 @@ def main():
             print(" band     |    n  | slope med: ref / start / fit (deg) | normal err med: start, fit | "
                   "recovered across / along | NEES med, <5.99 | across NEES med, <3.84 | fit sd med (deg) | "
                   "across error rms +- sd rms (deg)")
-            for lo, hi in BANDS + ((0, args.max_dist),):
+            for lo, hi in ((0, args.max_dist),) if args.all_only else BANDS + ((0, args.max_dist),):
                 m = ok & seen & (dist >= lo) & (dist < hi)
                 if not m.any():
                     continue
@@ -239,6 +309,12 @@ def main():
                     rms_s = np.degrees(np.arctan(np.sqrt(np.mean(np.einsum("ka,kab,kb->k", ac, C[m], ac)))))
                     line += (f" {np.nanmedian(ne):8.3g}, {np.nanmean(ne < CHI2_2):4.0%} | {np.nanmedian(na):8.3g}, "
                              f"{np.nanmean(na < CHI2_1):4.0%}  | {np.median(sd):.2f} | {rms_e:5.1f} +- {rms_s:4.2f}")
+                if args.joint and C is not None:
+                    W_ = np.flatnonzero(m)
+                    rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
+                    rv = np.einsum("ka,kab,kb->k", ac, R[m], ac)
+                    q = joint_across(path, rows, ea, rv, mesh.n_vertices)
+                    line += f" | joint across NEES / k {q / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
                 print(line)
 
 
