@@ -135,7 +135,7 @@ def observed_vertices(problem: Problem, d) -> np.ndarray:
     return seen
 
 
-def with_ratio(problem: Problem, d, times: list[np.ndarray], rm: RatioMatch, log=print) -> Problem:
+def with_ratio(problem: Problem, d, times: list[np.ndarray], rm: RatioMatch, log=print, gains=None) -> Problem:
     r"""The problem with the ratio match (`bbf.match.ratio`) at depths d: cells and visits, gains and shapes, all held.
 
     times: per pass (n,), the ping times that split a cell's bins of one pass into visits. Each scored
@@ -145,14 +145,15 @@ def with_ratio(problem: Problem, d, times: list[np.ndarray], rm: RatioMatch, log
     footprint (no seabed echo), or for ring cells with one off the mesh, stay in the ping factor. Then, at
     that render, each ping-side's gain (`objective.ratio_gains`) and each visit's shape with the model
     error (`visit_shapes`), which the round holds: followed, the gains give gradients with no curvature
-    behind them and the shapes let the factor widen itself.
+    behind them and the shapes let the factor widen itself. gains: per pass (n, 2), given log-kappas to hold
+    instead of the modes (e.g. a twin's true ones).
     """
     pb = problem
     if pb.refl is not None:
         raise ValueError("the ratio match replaces the reflectivity field: give one of ratio and refl")
     t0 = time.time()
     S, fp = render_footprints(pb, d)  # one render gives both
-    pb = ratio_from_render(pb, S, fp, times, rm)
+    pb = ratio_from_render(pb, S, fp, times, rm, gains=gains)
     ra = pb.ratio
     assert ra is not None
     n_all = sum(int((u & (y > 0)).sum()) for u, y in zip(pb.uses_all(), pb.y))
@@ -165,12 +166,13 @@ def with_ratio(problem: Problem, d, times: list[np.ndarray], rm: RatioMatch, log
     return pb
 
 
-def ratio_from_render(problem: Problem, S, fp, times: list[np.ndarray], rm: RatioMatch) -> Problem:
-    """The problem with the ratio assignment, gains and held shapes made at the render S and footprints fp (`with_ratio`)."""
+def ratio_from_render(problem: Problem, S, fp, times: list[np.ndarray], rm: RatioMatch, gains=None) -> Problem:
+    """The problem with the ratio assignment, gains and held shapes made at the render S and footprints fp (`with_ratio`);
+    gains (per pass (n, 2)) given are held instead of the modes at S."""
     pb = problem
     ra = assign(fp, times, pb.y, pb.uses_all(), float(pb.theta.L), rm, pb.mesh)
     pb = dataclasses.replace(pb, ratio=ra, ratio_gain=None)
-    gains = ratio_gains(pb, S)
+    gains = ratio_gains(pb, S) if gains is None else [np.asarray(g, dtype=float) for g in gains]
     k_v = visit_shapes(ratio_means(pb, S, gains), ra, rm.model_sd)
     return dataclasses.replace(pb, ratio=dataclasses.replace(ra, shape=k_v), ratio_gain=gains)
 
@@ -184,7 +186,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
           shadow_stop: bool = True, temper: float | Sequence[float] = 1.0, field_steps: int | None = None,
           kappa_std: float | None = None, far_edge: bool = False, far_extent: float = 10.0,
           ratio: RatioMatch | None = None, coarse=None, slope_seen: bool = False,
-          log=print) -> dict:
+          ratio_kappa=None, freeze: bool = False, plug_depths=None, log=print) -> dict:
     r"""Run the outer loop from (d0, beta0); returns depths, trend, reflectivity, theta and history.
 
     refl: the prior of the log-reflectivity field :math:`\xi`; with it, :math:`\xi` is an unknown of
@@ -204,6 +206,13 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
     depend on :math:`\psi`. With every component held, :math:`\psi` is no unknown at all (as without
     psi_prior): on the real data a free beam fitted relief the depths had not yet taken up (a bank
     in one swath moved that side's beam), so it is held until the geometry has moved.
+
+    ratio_kappa: per pass (n, 2), log-kappas the ratio match holds instead of their modes at each render (a
+    twin's true per-ping-side reflectivities). freeze: set every plug-in in round 0 (theta, labels, cells and
+    visits, gains, shapes, slope faces) and keep them in the later rounds, with no reassignment after steps;
+    only the temper follows its schedule. plug_depths: (n,) depths at which round 0 sets its plug-ins (the
+    render theta is fitted on, the slope faces, the cells, visits and gains) instead of the current ones;
+    the Gauss--Newton steps still start from d0 (with `freeze`: an oracle's plug-ins on a twin).
 
     With `laplace_samples` > 0, also the Laplace posterior standard deviations of the depths
     (`sd_d`), trend (`sd_beta`) and field (`sd_xi`) at the final mode, from that many Monte Carlo samples.
@@ -332,11 +341,32 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
         """The temper of round rnd: the scalar, or the schedule's entry (its last beyond its end)."""
         return float(temper) if np.isscalar(temper) else float(temper[min(rnd, len(temper) - 1)])
 
+    frozen = None  # with `freeze`, round 0's problem: its theta, labels, cells, visits, gains, shapes, slope faces
     for rnd in range(rounds):
         t0 = time.time()
+        if frozen is not None:  # every plug-in as round 0 set it; only the temper follows the schedule
+            problem = dataclasses.replace(frozen, temper=temper_at(rnd))
+            log(f"round {rnd}: plug-ins frozen at round 0 (temper {temper_at(rnd)})")
+            J = jacobians(problem, d, xi)
+            Jb = beam_jacobian(problem, d, xi=xi) if problem.free_psi else None
+
+            def relin(d, psi, xi, pb=problem):
+                at = dataclasses.replace(pb, theta=with_psi(pb.theta, psi))
+                return jacobians(at, d, xi), (beam_jacobian(pb, d, psi, xi=xi) if pb.free_psi else None)
+
+            d, beta, psi, xi, hist = gauss_newton(problem, d, beta, J, Jb=Jb, xi=xi, max_iter=inner, relin=relin,
+                                                  coarse=coarse, reassign=None, log=log)
+            theta = with_psi(theta, psi)
+            history.append({"round": rnd, "gn": hist, "time": time.time() - t0})
+            if callback is not None:
+                callback(rnd, d, beta, theta)
+            continue
         # 1. labels (they move with the gain when psi's is free), then theta at the current depths
         theta, base = set_up(theta)
-        S = render(base, d, xi=xi)
+        d_plug = d if plug_depths is None or rnd > 0 else np.asarray(plug_depths, dtype=float)
+        if d_plug is not d:
+            log(f"round {rnd}: plug-ins set at the given depths, not the current ones")
+        S = render(base, d_plug, xi=xi)
         theta, fit = refit(theta, base, S)
         if rnd == 0 and refl is not None and xi0 is None:
             fixed = dataclasses.replace(base, theta=theta)
@@ -359,7 +389,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
         if not np.isscalar(temper):
             log(f"round {rnd}: temper {temper_at(rnd)} (continuation)")
         if slope_seen and prior.slope is not None:  # the slope factor only where an intensity constrains the face
-            faces = scored_faces(problem, d, batch=max(chunk, 32))
+            faces = scored_faces(problem, d_plug, batch=max(chunk, 32))
             problem = dataclasses.replace(problem, prior=dataclasses.replace(prior, slope_faces=faces))
             log(f"round {rnd}: slope factor on {faces.mean():.0%} of the faces (those under a scored bin)")
         # 2. Jacobians, 3. Gauss-Newton
@@ -371,8 +401,10 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
             d, beta, xi, _ = search_trend(fixed, d, beta, observed=seen, xi=xi, log=log, **trend_search)
             log(f"round {rnd}: trend search picked slopes ({beta[0]:+.3f}, {beta[1]:+.3f})")
         if ratio is not None:
-            problem = with_ratio(problem, d, [p.t for p in passes], ratio,
-                                 log=lambda s, rnd=rnd: log(f"round {rnd}: {s}"))
+            problem = with_ratio(problem, d_plug, [p.t for p in passes], ratio,
+                                 log=lambda s, rnd=rnd: log(f"round {rnd}: {s}"), gains=ratio_kappa)
+            if ratio_kappa is not None:
+                log(f"round {rnd}: ratio match reflectivities held at the given values")
         J = jacobians(problem, d, xi)
         Jb = beam_jacobian(problem, d, xi=xi) if problem.free_psi else None
         log(f"round {rnd}: Jacobians in {time.time() - tj:.0f}s")
@@ -382,11 +414,11 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
             return jacobians(at, d, xi), (beam_jacobian(pb, d, psi, xi=xi) if pb.free_psi else None)
 
         reassign, latest = None, {"problem": problem}
-        if ratio is not None and ratio.per_step:
+        if ratio is not None and ratio.per_step and not freeze:
             times = [p.t for p in passes]
 
             def reassign(pb, d, S, fp, latest=latest):
-                latest["problem"] = ratio_from_render(pb, S, fp, times, ratio)
+                latest["problem"] = ratio_from_render(pb, S, fp, times, ratio, gains=ratio_kappa)
                 return latest["problem"]
 
         d, beta, psi, xi, hist = gauss_newton(problem, d, beta, J, Jb=Jb, xi=xi, max_iter=inner, relin=relin,
@@ -396,6 +428,8 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
             log(f"round {rnd}: last ratio assignment: {problem.ratio.n_cells} cells in {problem.ratio.n_units} visits")
         theta = with_psi(theta, psi)
         history.append({"round": rnd, "gn": hist, "time": time.time() - t0})
+        if freeze and frozen is None:
+            frozen = problem
         if callback is not None:
             callback(rnd, d, beta, theta)
     if problem is not None:

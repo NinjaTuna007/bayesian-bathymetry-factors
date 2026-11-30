@@ -5,7 +5,8 @@ fine bins, and each fine bin takes the mean whose centered window holds it (the 
 `coarsen_pass` averages). A coarse level makes a staircase of the echo onset at fine resolution,
 which biases the first echoes the detector reads (at level 27 about 0.3 m near); level 3 keeps
 the staircase to a few centimeters. Shape, spike rates and per-ping gain spread are the
-prototype's, at full resolution.
+prototype's, at full resolution. The drawn log reflectivity of every ping side (transmit power included)
+is saved as `<pass>/log_kappa` (n, 2), the truth of the per-ping-side reflectivities.
 
 Usage: python scripts/make_twin.py TRUTH.npz PASSES.npz OUT.npz --beam-response BEAM.npz [--level 3]
 """
@@ -75,16 +76,19 @@ def main():
         r = np.asarray(bin_ranges(B, p.dr))
         off = p.log_power()
         y = np.zeros((p.n_pings, 2, B), np.float32)
+        lk = np.zeros((p.n_pings, 2))  # the drawn log reflectivity of each ping side (with the transmit power)
         for c in (0, 1):
             st = full.at(c)
             g = np.exp(np.asarray(log_gain(r, st.gain_db)))
             u = np.asarray(full.log_kappa_mean)[c] + off + GAIN_SD * rng.standard_normal(p.n_pings)
+            lk[:, c] = u
             bg = np.asarray(background(full, c, r[None, :], off[:, None]))
             I_bar = g[None] * (np.exp(u)[:, None] * np.asarray(Sc)[:, c][:, idx] + bg)
             I_sp = I_bar + g[None] * (st.eta + st.zeta * np.exp(-r / st.ell))[None]
             spike = rng.random(I_bar.shape) < st.eps
             y[:, c] = np.where(spike, rng.gamma(1.0, I_sp), rng.gamma(full.L, I_bar / full.L))
         out[f"{i}/y"] = y
+        out[f"{i}/log_kappa"] = lk
         log(f"pass {i}: real median intensity {np.median(p.y):.3g}, twin {np.median(y):.3g}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(args.out, **out)

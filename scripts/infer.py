@@ -216,6 +216,15 @@ def main():
                          "(labels, cells and theta held), d the run's depths, for each d0 of --sweep-from")
     ap.add_argument("--sweep-from", nargs="+", default=["mean"], metavar="STATE",
                     help="d0 of --sweep: saved states, or 'mean' (the depths' mean over the seen vertices: scaling the relief)")
+    ap.add_argument("--kappa-from", type=Path, metavar="TWIN.npz",
+                    help="the ratio match holds these per-ping-side log reflectivities (<pass>/log_kappa of a twin "
+                         "written by make_twin.py) instead of their modes at each render")
+    ap.add_argument("--freeze-plugins", action="store_true",
+                    help="set every plug-in (theta, cells and visits, reflectivities, shapes, slope faces) in round 0 "
+                         "and keep them; no reassignment after steps")
+    ap.add_argument("--plugins-at", type=Path, metavar="STATE",
+                    help="round 0 sets its plug-ins at these depths (a saved state), not at the start; with "
+                         "--freeze-plugins, e.g. a twin's truth while the depths start flat")
     ap.add_argument("--save-precision", action="store_true",
                     help="also write the Laplace precision (<out>_H.npz) and the seen vertices (<out>_seen.npz)")
     ap.add_argument("--slope-everywhere", action="store_true",
@@ -345,6 +354,20 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     save_depths(args.out.with_name(args.out.stem + "_start.npz"), mesh, d, beta=beta)
 
+    ratio_kappa = None
+    if args.kappa_from is not None:  # a twin's true per-ping-side reflectivities, without the held-out pings
+        zk = np.load(args.kappa_from)
+        ratio_kappa = []
+        for i, p in enumerate(passes):
+            lk = zk[f"{i}/log_kappa"]
+            if args.hold_out > 0:
+                lk = lk[np.arange(len(lk)) % args.hold_out != args.hold_out // 2]
+            assert len(lk) == p.n_pings, f"--kappa-from: pass {i} has {len(lk)} reflectivities for {p.n_pings} pings"
+            ratio_kappa.append(lk)
+        log(f"ratio match reflectivities from {args.kappa_from}, held")
+    if args.freeze_plugins:
+        log("plug-ins set in round 0 and frozen")
+
     # coarse to fine
     out, xi = None, None
     refl = None if args.no_field or args.match != "field" else Reflectivity(mesh, args.rho_xi, args.sigma_xi)
@@ -378,6 +401,8 @@ def main():
                     field_steps=FIELD_STEPS,
                     kappa_std=args.kappa_std or None, far_edge=args.far_edge, far_extent=args.far_extent, ratio=ratio,
                     coarse=args.coarse, slope_seen=not args.slope_everywhere,
+                    ratio_kappa=ratio_kappa, freeze=args.freeze_plugins,
+                    plug_depths=None if args.plugins_at is None else load_depths(args.plugins_at)[1],
                     log=log, **extra)
         d, beta, xi = out["d"], out["beta"], out["xi"]
         to = out["theta"]

@@ -308,7 +308,8 @@ def main():
                     rms_e = np.degrees(np.arctan(np.sqrt(np.mean(ea**2))))  # across-track gradient error, rms
                     rms_s = np.degrees(np.arctan(np.sqrt(np.mean(np.einsum("ka,kab,kb->k", ac, C[m], ac)))))
                     line += (f" {np.nanmedian(ne):8.3g}, {np.nanmean(ne < CHI2_2):4.0%} | {np.nanmedian(na):8.3g}, "
-                             f"{np.nanmean(na < CHI2_1):4.0%}  | {np.median(sd):.2f} | {rms_e:5.1f} +- {rms_s:4.2f}")
+                             f"{np.nanmean(na < CHI2_1):4.0%}  | {np.median(sd):.2f} | {rms_e:5.1f} +- {rms_s:4.2f} | "
+                             f"across NEES mean {np.nanmean(na):.3g}")
                 if args.joint and C is not None:
                     W_ = np.flatnonzero(m)
                     rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
