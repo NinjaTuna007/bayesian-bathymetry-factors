@@ -85,15 +85,15 @@ def main():
     im2 = axs[2].tripcolor(mesh_tri(onref), np.clip(sd, 0.02, None), **kw2)
     axs[2].set_title("(c) our standard deviation", fontsize=8)
     cb2 = fig.colorbar(im2, ax=axs[2], shrink=0.85, pad=0.01)
-    cb2.set_label("sd (m)", fontsize=7)
+    cb2.set_label("SD (m)", fontsize=7)
     cb2.ax.tick_params(labelsize=6)
     for ax in axs:
         for p in tr:
             ax.plot(p[:, 0] - o[0], p[:, 1] - o[1], color="w", lw=0.4)
         ax.set_aspect("equal")
         ax.tick_params(labelsize=6)
-        ax.set_xlabel("east (m)", fontsize=7)
-    axs[0].set_ylabel("north (m)", fontsize=7)
+        ax.set_xlabel("East (m)", fontsize=7)
+    axs[0].set_ylabel("North (m)", fontsize=7)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.out, dpi=300)
     print(f"wrote {args.out}; depth scale {lim.round(1)} m; seen {np.mean(seen[near]):.0%} of the vertices in reach, "

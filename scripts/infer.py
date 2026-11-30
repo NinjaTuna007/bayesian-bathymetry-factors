@@ -63,6 +63,7 @@ from theta_io import theta_arrays, theta_from
 from bbf import prior as PR
 from bbf.inference import init as I
 from bbf.inference.loop import infer
+from bbf.inference.objective import value_and_grad
 from bbf.inference.multiscale import coarsen_pass, coarsen_theta
 from bbf.io import Pass, load_depths, load_patch, save_depths
 from bbf.match import RatioMatch, Reflectivity, align_passes
@@ -113,6 +114,48 @@ def gn_history(out) -> dict:
     """Per accepted Gauss--Newton step of a level (rounds concatenated): value, gain, predicted gain, ratio, time."""
     steps = [h for r in out["history"] for h in r["gn"] if "rho" in h]
     return {f"gn_{k}": np.array([h[k] for h in steps]) for k in ("ell", "gain", "pred", "rho", "step", "time", "lam")}
+
+
+def objective_terms(problem, d, beta) -> dict:
+    r"""The terms of :math:`\ell` at depths d on a fixed problem: data (ping and match factors), first return,
+    horizon, Matérn prior (with :math:`\beta`'s), slope factor."""
+    total, _, det = value_and_grad(problem, d, beta)
+    pr = problem.prior
+    matern = dataclasses.replace(pr, slope=None, slope_nu=None).log_density(np.asarray(d), np.asarray(beta))
+    return {"total": total, "data": det["data"], "first_return": det["first_return_value"], "horizon": det["horizon_value"],
+            "matern": matern, "slope": pr.log_density(np.asarray(d), np.asarray(beta)) - matern}
+
+
+def sweep(path: Path, out: dict, mesh, d, beta, alphas, froms) -> None:
+    r"""Evaluate the terms of :math:`\ell` along :math:`d_0 + \alpha (d - d_0)` for each :math:`d_0`, on the final
+    problem (labels, cells, gains and theta of the run held); write `<stem>_sweep.npz` and print the terms
+    relative to :math:`\alpha = 1`."""
+    problem = out["problem"]
+    seen = np.zeros(mesh.n_vertices, bool)
+    if "scored_faces" in out:
+        seen[np.asarray(mesh.triangles)[out["scored_faces"]].ravel()] = True
+    else:
+        seen[:] = True
+    res = {}
+    for src in froms:
+        d0 = np.full_like(d, d[seen].mean()) if src == "mean" else np.asarray(load_depths(Path(src))[1], dtype=float)
+        name = "mean" if src == "mean" else Path(src).stem
+        rows = []
+        for a in alphas:
+            t0 = time.time()
+            rows.append(objective_terms(problem, d0 + a * (d - d0), beta))
+            log(f"sweep {name} alpha {a:.2f}: " + ", ".join(f"{k} {v:.1f}" for k, v in rows[-1].items())
+                + f" ({time.time() - t0:.0f}s)")
+        keys = list(rows[0])
+        res[name] = np.array([[r[k] for k in keys] for r in rows])
+        ref = res[name][list(alphas).index(1.0)] if 1.0 in alphas else res[name][-1]
+        log(f"sweep {name}, relative to alpha 1 (positive: better than d):")
+        log("  alpha | " + " | ".join(f"{k:>12s}" for k in keys))
+        for a, row in zip(alphas, res[name]):
+            log(f"  {a:5.2f} | " + " | ".join(f"{v:12.1f}" for v in row - ref))
+    np.savez(path.with_name(f"{path.stem}_sweep.npz"), alphas=np.asarray(alphas), terms=np.array(keys),
+             **{f"from_{k}": v for k, v in res.items()})
+    log(f"wrote {path.with_name(f'{path.stem}_sweep.npz')}")
 
 
 def save_precision(path: Path, out: dict, mesh) -> None:
@@ -168,6 +211,11 @@ def main():
                     help="ratio match: sd of the model error on a visit's log prediction (0: speckle alone)")
     ap.add_argument("--no-field", action="store_true",
                     help="no log-reflectivity field: each ping-side keeps one reflectivity (its gain), the passes are not matched")
+    ap.add_argument("--sweep", type=float, nargs="+", metavar="ALPHA",
+                    help="after the run, evaluate the objective's terms at d0 + alpha (d - d0) on the final problem "
+                         "(labels, cells and theta held), d the run's depths, for each d0 of --sweep-from")
+    ap.add_argument("--sweep-from", nargs="+", default=["mean"], metavar="STATE",
+                    help="d0 of --sweep: saved states, or 'mean' (the depths' mean over the seen vertices: scaling the relief)")
     ap.add_argument("--save-precision", action="store_true",
                     help="also write the Laplace precision (<out>_H.npz) and the seen vertices (<out>_seen.npz)")
     ap.add_argument("--slope-everywhere", action="store_true",
@@ -350,6 +398,8 @@ def main():
                 **state)
     if args.save_precision:
         save_precision(args.out, out, mesh)
+    if args.sweep:
+        sweep(args.out, out, mesh, d, beta, args.sweep, args.sweep_from)
     log(f"wrote {args.out}; total {(time.time() - t_start) / 60:.0f} min")
 
     # depth and uncertainty maps over the vertices the passes see
