@@ -89,7 +89,7 @@ def main():
     cb2.ax.tick_params(labelsize=6)
     for ax in axs:
         for p in tr:
-            ax.plot(p[:, 0] - o[0], p[:, 1] - o[1], color="k", lw=0.4)
+            ax.plot(p[:, 0] - o[0], p[:, 1] - o[1], color="w", lw=0.4)
         ax.set_aspect("equal")
         ax.tick_params(labelsize=6)
         ax.set_xlabel("east (m)", fontsize=7)
