@@ -46,7 +46,8 @@ def laplace(problem: Problem, d, beta, J, n_samples: int = 200, rng=None, Jb=Non
 
     Returns the depth standard deviations (n,), those of :math:`\beta` (3, or 1),, of :math:`\psi` (2, 3)
     when it is free (zero for its held components), of :math:`\xi` (n,) when the problem has the field, and the augmented
-    precision H it came from (undamped). With the ratio match, its curvature is that of the problem's
+    precision H it came from (undamped) with `free`, the mask of its rows that are unknowns (held
+    sonar parameters are not). With the ratio match, its curvature is that of the problem's
     held cells, shapes and gains (`ggn.assemble`).
     """
     _, _, det = value_and_grad(problem, d, beta, psi=psi, xi=xi)
@@ -59,7 +60,7 @@ def laplace(problem: Problem, d, beta, J, n_samples: int = 200, rng=None, Jb=Non
     var = np.zeros(lay["size"])  # held sonar parameters are known: no variance, and conditioned on
     var[free] = marginal_variances(sp.csr_matrix(H)[free][:, free], n_samples, rng)
     n, ib, ip = lay["n"], lay["beta"], lay["psi"]
-    out = {"sd_d": np.sqrt(var[:n]), "sd_beta": np.sqrt(var[ib:ib + lay["n_beta"]]), "H": H}
+    out = {"sd_d": np.sqrt(var[:n]), "sd_beta": np.sqrt(var[ib:ib + lay["n_beta"]]), "H": H, "free": free}
     if problem.refl is not None:
         out["sd_xi"] = np.sqrt(var[lay["xi"]:lay["xi"] + n])
     if problem.free_psi:

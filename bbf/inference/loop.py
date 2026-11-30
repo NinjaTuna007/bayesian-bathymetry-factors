@@ -207,6 +207,9 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
 
     With `laplace_samples` > 0, also the Laplace posterior standard deviations of the depths
     (`sd_d`), trend (`sd_beta`) and field (`sd_xi`) at the final mode, from that many Monte Carlo samples.
+    The result then also holds the Laplace precision (`precision`, sparse, over the augmented vector of
+    `ggn.layout`), the mask of its free rows (`precision_free`) and, with `slope_seen`, the scored faces
+    (`scored_faces`).
 
     first_return: the first echoes and the first-return factor's constants
     (`bbf.ping.first_return`); it ties the seabed under the tracks, where the beam predicts little
@@ -409,5 +412,8 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
         Jb = beam_jacobian(problem, d, xi=xi) if problem.free_psi else None
         lap = laplace(problem, d, beta, jacobians(problem, d, xi), n_samples=laplace_samples, rng=seed, Jb=Jb, xi=xi)
         out.update({k: lap[k] for k in ("sd_d", "sd_beta", "sd_psi", "sd_xi") if k in lap})
+        out.update(precision=lap["H"], precision_free=lap["free"])  # for posterior samples after the run
+        if problem.prior.slope_faces is not None:
+            out["scored_faces"] = np.asarray(problem.prior.slope_faces, bool)
         log(f"Laplace: depth sd median {np.median(lap['sd_d']):.2f} m in {time.time() - t0:.0f}s")
     return out

@@ -115,6 +115,17 @@ def gn_history(out) -> dict:
     return {f"gn_{k}": np.array([h[k] for h in steps]) for k in ("ell", "gain", "pred", "rho", "step", "time", "lam")}
 
 
+def save_precision(path: Path, out: dict, mesh) -> None:
+    r"""Write the Laplace precision :math:`H` and its free rows to `<stem>_H.npz`, and to `<stem>_seen.npz` the
+    number of scored faces at each vertex (`count`, the seen mask of `scripts/twin_eval.py`)."""
+    H = out["precision"].tocsr()
+    np.savez(path.with_name(f"{path.stem}_H.npz"), data=H.data, indices=H.indices, indptr=H.indptr,
+             shape=H.shape, free=out["precision_free"], n=mesh.n_vertices)
+    if "scored_faces" in out:
+        tri = np.asarray(mesh.triangles)[out["scored_faces"]]
+        np.savez(path.with_name(f"{path.stem}_seen.npz"), count=np.bincount(tri.ravel(), minlength=mesh.n_vertices))
+
+
 def main():
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("patches", type=Path)
@@ -157,6 +168,8 @@ def main():
                     help="ratio match: sd of the model error on a visit's log prediction (0: speckle alone)")
     ap.add_argument("--no-field", action="store_true",
                     help="no log-reflectivity field: each ping-side keeps one reflectivity (its gain), the passes are not matched")
+    ap.add_argument("--save-precision", action="store_true",
+                    help="also write the Laplace precision (<out>_H.npz) and the seen vertices (<out>_seen.npz)")
     ap.add_argument("--slope-everywhere", action="store_true",
                     help="apply the slope factor on every face (default: only on faces under a scored bin, "
                          "so that unseen seabed is left to the Matern field and stays uncertain)")
@@ -335,6 +348,8 @@ def main():
     save_depths(args.out, mesh, d, beta=beta, sd_d=out["sd_d"], sd_beta=out["sd_beta"], psi=out["psi"], **({} if xi is None else {"xi": xi}),
                 **{k: out[k] for k in ("sd_psi", "sd_xi", "cell_key", "log_kappa_cell", "cell_spread") if k in out},
                 **state)
+    if args.save_precision:
+        save_precision(args.out, out, mesh)
     log(f"wrote {args.out}; total {(time.time() - t_start) / 60:.0f} min")
 
     # depth and uncertainty maps over the vertices the passes see
