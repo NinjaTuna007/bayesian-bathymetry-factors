@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""Paper figure: the 3DSS reference depth, a run's depth and its posterior sd, with the tracks drawn over each.
 
-Usage: python scripts/paper_map.py RUN.npz PASSES.npz POINTS.npz|POINTS.npy [--out ../article/figs/depth_map.pdf]
+Usage: python article_fig_scripts/paper_map.py RUN.npz PASSES.npz POINTS.npz|POINTS.npy [--out ../article/figs/depth_map.pdf]
        [--width 7.16]
 
 The reference (evaluation only) is the 3DSS points averaged per mesh vertex (`twin_eval.reference_on_mesh`).
@@ -12,6 +12,7 @@ left corner of the drawn area. The sd panel is on a log scale, so seen ground (c
 (meters) both show.
 """
 import argparse
+import sys
 from pathlib import Path
 
 import matplotlib
@@ -24,6 +25,8 @@ from matplotlib.tri import Triangulation
 from scipy.spatial import KDTree
 
 from bbf.io import load_depths
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))  # run_map, twin_eval
 from run_map import reach_of, tracks_of
 from twin_eval import reference_on_mesh
 
@@ -75,7 +78,7 @@ def main():
         axs[1].tripcolor(mesh_tri(near), d, **faded(kw))
     axs[1].tripcolor(mesh_tri(onref), d, **kw)
     axs[1].set_title("(b) our depth", fontsize=8)
-    cb = fig.colorbar(im, ax=axs[:2], shrink=0.85, pad=0.01)
+    cb = fig.colorbar(im, cax=axs[1].inset_axes([1.03, 0, 0.05, 1]))  # as tall as the panel
     cb.set_label("depth below sonar (m)", fontsize=7)
     cb.ax.tick_params(labelsize=6)
     sd = ex["sd_d"]
@@ -84,7 +87,7 @@ def main():
         axs[2].tripcolor(mesh_tri(near), np.clip(sd, 0.02, None), **faded(kw2))
     im2 = axs[2].tripcolor(mesh_tri(onref), np.clip(sd, 0.02, None), **kw2)
     axs[2].set_title("(c) our standard deviation", fontsize=8)
-    cb2 = fig.colorbar(im2, ax=axs[2], shrink=0.85, pad=0.01)
+    cb2 = fig.colorbar(im2, cax=axs[2].inset_axes([1.03, 0, 0.05, 1]))
     cb2.set_label("SD (m)", fontsize=7)
     cb2.ax.tick_params(labelsize=6)
     for ax in axs:
@@ -95,7 +98,7 @@ def main():
         ax.set_xlabel("East (m)", fontsize=7)
     axs[0].set_ylabel("North (m)", fontsize=7)
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(args.out, dpi=300)
+    fig.savefig(args.out, dpi=300, bbox_inches="tight", pad_inches=0.02)  # no empty band above and below the equal-aspect panels
     print(f"wrote {args.out}; depth scale {lim.round(1)} m; seen {np.mean(seen[near]):.0%} of the vertices in reach, "
           f"{np.mean(onref[near]):.0%} of them with reference depth")
 
