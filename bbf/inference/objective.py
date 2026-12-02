@@ -1,8 +1,7 @@
 r"""The log posterior of the depths and its gradient, through the rendered unit intensities.
 
 Every data factor depends on the depths only through the unit intensities :math:`S` of the
-pings (`bbf.ping.unit_intensity`): the ping factor through each ping-side's :math:`S` and the
-shadow factor through block means of :math:`S`. So
+pings (`bbf.ping.unit_intensity`): the ping factor through each ping-side's :math:`S`. So
 
 .. math::
 
@@ -10,37 +9,20 @@ shadow factor through block means of :math:`S`. So
 
 and :math:`\nabla_d F = J^\top \nabla_S F` with :math:`J = \partial S / \partial d`. The first-return
 and horizon factors (`Problem.first_return`, `Problem.horizon`) depend on the geometry alone and
-are added with their own gradients; with the horizon factor the dark-block shadow term is left out. :math:`\nabla_S F`
+are added with their own gradients; the horizon factor scores the lit/dark labels. :math:`\nabla_S F`
 is one JAX gradient over all pings; :math:`J^\top` is applied in chunks of pings, so memory
-stays that of one chunk.
+stays that of one chunk. The sonar parameters :math:`\psi` stay at the values in `Problem.theta`.
 
-With `Problem.refl` set, the log-reflectivity field :math:`\xi` on the vertices (`bbf.match`) is
-an unknown too. It enters through the render alone, :math:`S = S(d, \xi)`, which is how the
-passes are matched: all of them render through the same field. Its prior :math:`\log p(\xi)` is
-added, and the gradient in :math:`\xi` is :math:`(\partial S / \partial \xi)^\top \nabla_S F` from the same
-reverse pass. Without it :math:`\xi = 0`.
-
-The sonar parameters :math:`\psi` (beam centre and width, linear gain; `bbf.ping.theta.psi_of`)
-are an argument too: the beam reaches :math:`F` through :math:`S`, the gain directly. With
-`Problem.psi_prior` set they are unknowns of the graph with a Gaussian prior, and the gradient
-includes them; otherwise they stay at the values in `Problem.theta`. `Problem.psi_held` keeps
-some of them fixed while the others are fitted, e.g. the gain with the beam free: the labels and
-the background are relative to the gain, so a fitted gain chooses which bins are scored.
-
-With `Problem.ratio` set, the passes are matched by the ratio match instead (`bbf.match.ratio`):
+With `Problem.ratio` set, the passes are matched by the ratio match (`bbf.match.ratio`):
 the bins of ground cells seen in several visits leave the ping factor and are scored by
-:math:`\tau \sum_\text{cells} \log p(Y_{1..m})`, with :math:`\tau` = `Problem.temper` as on the ping and
-shadow factors (its bins are the ping factor's otherwise, and their sums assume them independent too).
+:math:`\tau \sum_\text{cells} \log p(Y_{1..m})`, with :math:`\tau` = `Problem.temper` as on the ping
+factor (its bins are the ping factor's otherwise, and their sums assume them independent too).
 Its predicted means are the ping factor's, :math:`\bar I_b = g_c(r_b) (e^{u} S_b + N_c(r_b, o))`, with the
 background law in range and transmit power :math:`o` (`bbf.ping.factor.background`), at each
-ping-side's gain :math:`u` held for the round (`Problem.ratio_gain`, `ratio_gains`). The field
-and the ratio match are two ways of matching the passes; a problem takes one of them.
+ping-side's gain :math:`u` held for the round (`Problem.ratio_gain`, `ratio_gains`).
 
-With `Problem.shared_gain` the ping factor uses that same held gain: each ping-side has one
-:math:`u`, the mode over all its scored bins (`ratio_gains`), and the ping factor scores its own bins
-at it, :math:`\tau \sum_b \log p(y_b \mid S, u) + \log p(u)`, instead of integrating a second
-:math:`u` fitted to the bins the match leaves it (often a handful), which can take up the brightness
-the depths should explain.
+The render takes a log-reflectivity field :math:`\xi` on the vertices (`render(..., xi=)`), which a twin's
+truth is rendered with (`scripts/make_twin.py`); the fit renders at :math:`\xi = 0`.
 """
 from dataclasses import dataclass
 from functools import cache, cached_property, lru_cache
@@ -52,21 +34,17 @@ import numpy as np
 from bbf import mesh as M
 from bbf.match.ratio import RatioAssignment, log_ratio_match, log_ratio_match_padded
 from bbf.match.ratio import padded as pad_assignment
-from bbf.match.reflectivity import Reflectivity
 from bbf.ping.factor import (
     WARM_ITERS,
-    _objective,
-    bin_ranges,
     laplace_ping_side,
-    log_gain,
     mode,
     predicted,
 )
 from bbf.ping.first_return import FirstReturn, first_return_term
 from bbf.ping.horizon import Horizon, horizon_term
 from bbf.ping.render import unit_intensity, unit_intensity_footprint
-from bbf.ping.shadow import log_shadow_side, ping_use
-from bbf.ping.theta import Theta, psi_of, render_key, render_theta, with_psi
+from bbf.ping.shadow import ping_use
+from bbf.ping.theta import Theta, psi_of, render_key, render_theta
 from bbf.prior import Prior
 
 
@@ -87,46 +65,13 @@ class Problem:
     dr: float
     chunk: int = 32
     valid: list[np.ndarray] | None = None  # per pass (n, 2, n_blocks): blocks to use (see onset_valid)
-    psi_prior: tuple[np.ndarray, np.ndarray] | None = None  # (mean, sd) of psi (2, 3); None: psi fixed
-    psi_held: np.ndarray | None = None  # (2, 3) bool: components of a free psi kept at their start; None: none
-    refl: Reflectivity | None = None  # prior of the log-reflectivity field xi; None: no field
     kappa_offset: list[np.ndarray] | None = None  # per pass (n,): known shift of the log-kappa prior mean (log power)
     first_return: FirstReturn | None = None  # first echoes per ping-side; None: no first-return factor
-    horizon: Horizon | None = None  # horizon factor on the labels; None: the dark-block shadow term instead
-    temper: float = 1.0  # factor on the intensity log likelihood (ping and shadow factors): bins are not independent
+    horizon: Horizon | None = None  # horizon factor on the labels; None: the labels are not scored
+    temper: float = 1.0  # factor on the intensity log likelihood (ping factor and ratio match): bins are not independent
     mode_grid: int = 0  # starts of each log-kappa mode search (`bbf.ping.factor.mode`); 0: from one start
-    shadow_stop: bool = True  # hold log-kappa fixed in the shadow factor's derivative (`log_shadow_side`)
-    shadow_gain: bool = False  # score dark blocks against the gain the labels were taken with (`lit_probability`)
     ratio: RatioAssignment | None = None  # ratio match (bbf.match.ratio); its bins leave the ping factor
     ratio_gain: list[np.ndarray] | None = None  # per pass (n, 2): the ratio match's log-kappas, held fixed (`ratio_gains`)
-    shared_gain: bool = False  # the ping factor scores its bins at the held ratio_gain too, instead of integrating its own u
-
-    def __post_init__(self):
-        if self.ratio is not None and self.refl is not None:
-            raise ValueError("the ratio match replaces the reflectivity field: give one of ratio and refl")
-
-    @property
-    def free_psi(self) -> bool:
-        return self.psi_prior is not None
-
-    @property
-    def n_xi(self) -> int:
-        r"""Number of unknowns of :math:`\xi`: one per vertex, or none without the field."""
-        return 0 if self.refl is None else self.mesh.n_vertices
-
-    def psi_log_prior(self, psi) -> tuple[float, np.ndarray]:
-        r"""Gaussian log prior of :math:`\psi` and its gradient (2, 3); zero when :math:`\psi` is fixed."""
-        if self.psi_prior is None:
-            return 0.0, np.zeros((2, 3))
-        mean, sd = (np.asarray(a, float) for a in self.psi_prior)
-        z = (np.asarray(psi) - mean) / sd
-        return float(-0.5 * np.sum(z**2) - np.sum(np.log(sd)) - z.size * 0.5 * np.log(2 * np.pi)), -z / sd
-
-    def xi_log_prior(self, xi) -> tuple[float, np.ndarray]:
-        r""":math:`\log p(\xi)` and its gradient (n,); zero without the field."""
-        if self.refl is None:
-            return 0.0, np.zeros(self.mesh.n_vertices)
-        return self.refl.log_density(np.asarray(xi)), self.refl.grad(np.asarray(xi))
 
     @property
     def n_bins(self) -> int:
@@ -194,25 +139,13 @@ def _render_footprint_jit(key: tuple):
 @cache
 def _vjp_jit(key: tuple):
     def chunk_vjp(d, poses, psi, xi, g):
-        _, vjp = jax.vjp(lambda d, psi, xi: _render_chunk(key, d, poses, psi, xi), d, psi, xi)
-        return vjp(g)
+        _, vjp = jax.vjp(lambda d: _render_chunk(key, d, poses, psi, xi), d)
+        return vjp(g)[0]
     return jax.jit(chunk_vjp)
 
 
-@cache
-def _beam_jvp_jit(key: tuple):
-    def chunk_jvp(d, poses, psi, xi):
-        # side c's S depends only on side c's beam, so one tangent per column covers both sides
-        cols = []
-        for k in (0, 1):
-            t = jnp.zeros_like(psi).at[:, k].set(1.0)
-            cols.append(jax.jvp(lambda p: _render_chunk(key, d, poses, p, xi), (psi,), (t,))[1])
-        return jnp.stack(cols, axis=-1)
-    return jax.jit(chunk_jvp)
-
-
-def _psi(problem: Problem, psi):
-    return jnp.asarray(psi_of(problem.theta) if psi is None else psi, dtype=float)
+def _psi(problem: Problem):
+    return jnp.asarray(psi_of(problem.theta), dtype=float)
 
 
 def _xi(problem: Problem, xi):
@@ -220,11 +153,11 @@ def _xi(problem: Problem, xi):
     return jnp.zeros(problem.mesh.n_vertices) if xi is None else jnp.asarray(xi, dtype=float)
 
 
-def render(problem: Problem, d, psi=None, xi=None) -> list[np.ndarray]:
-    r"""Unit intensities (n, 2, B) of every ping of every pass at depths d (:math:`\psi` default theta's, :math:`\xi` default 0)."""
+def render(problem: Problem, d, xi=None) -> list[np.ndarray]:
+    r"""Unit intensities (n, 2, B) of every ping of every pass at depths d (log reflectivity :math:`\xi` default 0)."""
     pb = problem
     f = _render_jit(_key(pb))
-    d, psi, xi = jnp.asarray(d), _psi(pb, psi), _xi(pb, xi)
+    d, psi, xi = jnp.asarray(d), _psi(pb), _xi(pb, xi)
     out = []
     for poses in pb.poses:
         S = np.zeros((len(poses), 2, pb.n_bins))
@@ -234,7 +167,7 @@ def render(problem: Problem, d, psi=None, xi=None) -> list[np.ndarray]:
     return out
 
 
-def render_footprints(problem: Problem, d, psi=None, xi=None) -> tuple[list[np.ndarray], list[np.ndarray]]:
+def render_footprints(problem: Problem, d) -> tuple[list[np.ndarray], list[np.ndarray]]:
     r"""`render` and the bins' footprints (`bbf.match.cells.footprints`) from the same samples.
 
     Returns (S per pass (n, 2, B), footprints per pass (n, 2, B, 2)): the ratio match takes both at a
@@ -242,7 +175,7 @@ def render_footprints(problem: Problem, d, psi=None, xi=None) -> tuple[list[np.n
     """
     pb = problem
     f = _render_footprint_jit(_key(pb))
-    d, psi, xi = jnp.asarray(d), _psi(pb, psi), _xi(pb, xi)
+    d, psi, xi = jnp.asarray(d), _psi(pb), _xi(pb, None)
     S_out, q_out = [], []
     for poses in pb.poses:
         S, q = np.zeros((len(poses), 2, pb.n_bins)), np.zeros((len(poses), 2, pb.n_bins, 2))
@@ -254,37 +187,24 @@ def render_footprints(problem: Problem, d, psi=None, xi=None) -> tuple[list[np.n
     return S_out, q_out
 
 
-def beam_jacobian(problem: Problem, d, psi=None, xi=None) -> list[np.ndarray]:
-    r"""Per pass (n, 2, B, 2): :math:`\partial S / \partial(\beta_0, \omega)` of each ping-side, with respect to its own side's beam."""
-    pb = problem
-    f = _beam_jvp_jit(_key(pb))
-    d, psi, xi = jnp.asarray(d), _psi(pb, psi), _xi(pb, xi)
-    out = []
-    for poses in pb.poses:
-        Jb = np.zeros((len(poses), 2, pb.n_bins, 2))
-        for idx, padded in _chunks(len(poses), pb.chunk):
-            Jb[idx] = np.asarray(f(d, jnp.asarray(poses[padded]), psi, xi))[: len(idx)]
-        out.append(Jb)
-    return out
-
-
 RATIO_CAPACITY = 1.25  # visits and cells the compiled data term holds, relative to the first assignment it sees
 
 
 class DataTerm:
-    r"""A compiled data term :math:`F(S, \hat u_0, \psi)` and the arguments it takes from the problem's ratio assignment.
+    r"""A compiled data term :math:`F(S, \hat u_0)` and the arguments it takes from the problem.
 
-    Called like a function: (value, :math:`\hat u` per pass (n, 2)). The bins the ping factor scores, the
-    held gains and the ratio match's cells, visits and shapes are arguments of the compiled function, not
-    constants in it, so `rebind` swaps in a new assignment of the same round without compiling again
-    (unless it outgrows the capacity, `RATIO_CAPACITY`).
+    Called like a function: (value, :math:`\hat u` per pass (n, 2)). The intensities, transmit-power
+    offsets, scored bins, held gains and the ratio match's cells, visits and shapes are arguments of the
+    compiled function, not constants in it: the compiled core is shared by every problem with the same
+    theta, temper, mode search and array shapes (`_data_core`), and `rebind` swaps in a new assignment of
+    the same round without compiling again (unless it outgrows the capacity, `RATIO_CAPACITY`).
     """
 
     def __init__(self, core, aux, caps, warm: bool):
         self.core, self.aux, self.caps, self.warm = core, aux, caps, warm
 
-    def __call__(self, S_list, u0_list=None, psi=None):
-        return self.core(S_list, u0_list, psi, self.aux)
+    def __call__(self, S_list, u0_list=None):
+        return self.core(S_list, u0_list, self.aux)
 
     def rebind(self, problem: Problem) -> "DataTerm":
         """The same compiled term with the arguments of `problem`, which differs from the one it was built for
@@ -296,9 +216,14 @@ class DataTerm:
 
 
 def _aux(problem: Problem, caps) -> dict:
-    """The data term's arguments that follow the ratio assignment: scored bins, gains, padded cells and visits."""
+    """The data term's arguments: intensities, offsets, scored bins (by the ping factor and in all), gains, and
+    the padded cells and visits."""
     pb = problem
-    out = {"uses": [jnp.asarray(u) for u in pb.uses()],
+    out = {"y": [jnp.asarray(y) for y in pb.y],
+           "offsets": ([jnp.zeros(y.shape[0]) for y in pb.y] if pb.kappa_offset is None
+                       else [jnp.asarray(o, dtype=float) for o in pb.kappa_offset]),
+           "uses": [jnp.asarray(u) for u in pb.uses()],
+           "uses_all": [jnp.asarray(u) for u in pb.uses_all()],
            "gains": ([jnp.zeros(y.shape[:2]) for y in pb.y] if pb.ratio_gain is None
                      else [jnp.asarray(g, dtype=float) for g in pb.ratio_gain])}
     if caps is not None:
@@ -307,29 +232,11 @@ def _aux(problem: Problem, caps) -> dict:
     return out
 
 
-@lru_cache(maxsize=8)  # compiled once per problem (hashed by identity); a round uses a few
-def data_term(problem: Problem, warm: bool = False) -> DataTerm:
-    r"""Compiled :math:`F(S, \hat u_0, \psi)` over all passes: (value, :math:`\hat u` per pass (n, 2)).
-
-    :math:`\hat u_0` and :math:`\psi` may be None (cold modes; theta's :math:`\psi`). With `warm`,
-    each ping-side's log-kappa mode starts from
-    :math:`\hat u_0` (per pass (n, 2), e.g. the previous evaluation's) and takes only a few
-    Newton steps, which is enough within a Gauss--Newton loop where the modes move little.
-    With held ratio shapes the match's arrays are padded to a capacity (`DataTerm.rebind`).
-    """
-    pb = problem
-    dr = pb.dr
-    ys = [jnp.asarray(y) for y in pb.y]
-    labels = [jnp.asarray(lab) for lab in pb.labels]
-    valids = [jnp.ones(lab.shape, bool) for lab in labels] if pb.valid is None else [jnp.asarray(v) for v in pb.valid]
-    offsets = ([jnp.zeros(y.shape[0]) for y in ys] if pb.kappa_offset is None
-               else [jnp.asarray(o, dtype=float) for o in pb.kappa_offset])
-    matched = pb.ratio is not None and pb.ratio.n_units > 0
-    held_gains = pb.ratio_gain is not None
-    caps = None
-    if matched and pb.ratio.shape is not None:
-        caps = (int(pb.ratio.n_units * RATIO_CAPACITY) + 16, int(pb.ratio.n_cells * RATIO_CAPACITY) + 16)
-    uses_all = [jnp.asarray(u) for u in pb.uses_all()]
+@lru_cache(maxsize=16)
+def _data_core(theta: Theta, temper: float, mode_grid: int, dr: float, matched: bool, held_gains: bool, caps, warm: bool,
+               ratio: RatioAssignment | None):
+    r"""The compiled :math:`F(S, \hat u_0, \text{aux})` for these constants (theta hashed by identity); `ratio` only
+    without held shapes (`caps` None), when the assignment is a constant of the function."""
 
     def ratio_mean(th, side, y, S, off, use_all, gain):
         """Predicted means (B,) the ratio match sees for one ping-side; zeros without it."""
@@ -337,63 +244,72 @@ def data_term(problem: Problem, warm: bool = False) -> DataTerm:
             return jnp.zeros_like(S)
         # the ping-side's gain: held for the round when given (`ratio_gains`); otherwise its mode over
         # every scored bin, which the gradient follows (and the curvature, `ggn.assemble`, does not)
-        u_r = gain if held_gains else mode(th, side, dr, y, S, use_all, offset=off, temper=pb.temper,
-                                           grid=pb.mode_grid)[0]
+        u_r = gain if held_gains else mode(th, side, dr, y, S, use_all, offset=off, temper=temper, grid=mode_grid)[0]
         return predicted(S, u_r, th, side, dr, off)[0]
 
-    shared = pb.shared_gain and held_gains
-
-    def side_terms(th, side, y, S, use, lab, val, u0, off, use_all, gain):
-        if shared:  # one gain per ping-side for both factors, its mode over all the side's bins, held for the round
-            F_u, _, _ = _objective(th, side, dr, y, S, use, off, pb.temper)
-            ping, u_hat = F_u(gain), gain
-        elif warm:
+    def side_terms(th, side, y, S, use, u0, off, use_all, gain):
+        if warm:
             ping, u_hat = laplace_ping_side(th, side, dr, y, S, use, u0=u0, iters=WARM_ITERS, offset=off,
-                                            temper=pb.temper, grid=pb.mode_grid)
+                                            temper=temper, grid=mode_grid)
         else:
-            ping, u_hat = laplace_ping_side(th, side, dr, y, S, use, offset=off, temper=pb.temper, grid=pb.mode_grid)
-        I_bar = ratio_mean(th, side, y, S, off, use_all, gain)
-        if pb.horizon is not None:  # the horizon factor scores the labels instead
-            return ping, u_hat, I_bar
-        ratio: jax.Array | float = 1.0
-        if pb.shadow_gain:  # the labels were thresholded with the gain of `pb.theta`
-            B, r = pb.theta.block, bin_ranges(pb.n_bins, dr)
-            lg = log_gain(r, th.at(side).gain_db) - log_gain(r, pb.theta.at(side).gain_db)
-            ratio = jnp.exp(lg[: pb.n_bins // B * B].reshape(-1, B).mean(axis=1))
-        return ping + pb.temper * log_shadow_side(th, side, lab, S, u_hat, val, dr, off, stop=pb.shadow_stop,
-                                                  gain_ratio=ratio), u_hat, I_bar
+            ping, u_hat = laplace_ping_side(th, side, dr, y, S, use, offset=off, temper=temper, grid=mode_grid)
+        return ping, u_hat, ratio_mean(th, side, y, S, off, use_all, gain)
 
-    psi0 = _psi(pb, None)
-
-    def F(S_list, u0_list, psi, aux):
-        th = with_psi(pb.theta, psi0 if psi is None else psi)
+    def F(S_list, u0_list, aux):
+        th = theta
         total, u_hats, I_bars = 0.0, [], []
+        ys = aux["y"]
         if u0_list is None:
             u0_list = [jnp.zeros(y.shape[:2]) for y in ys]
-        for y, S, use, lab, val, u0, off, ua, gn in zip(ys, S_list, aux["uses"], labels, valids, u0_list, offsets,
-                                                         uses_all, aux["gains"]):
+        for y, S, use, u0, off, ua, gn in zip(ys, S_list, aux["uses"], u0_list, aux["offsets"], aux["uses_all"],
+                                              aux["gains"]):
             us, ibs = [], []
             for side in (0, 1):
-                v, uh, ib = jax.vmap(lambda yy, SS, uu, ll, vv, u0s, oo, aa, gg, side=side:
-                                     side_terms(th, side, yy, SS, uu, ll, vv, u0s, oo, aa, gg))(
-                    y[:, side], S[:, side], use[:, side], lab[:, side], val[:, side], u0[:, side], off, ua[:, side],
-                    gn[:, side])
+                v, uh, ib = jax.vmap(lambda yy, SS, uu, u0s, oo, aa, gg, side=side:
+                                     side_terms(th, side, yy, SS, uu, u0s, oo, aa, gg))(
+                    y[:, side], S[:, side], use[:, side], u0[:, side], off, ua[:, side], gn[:, side])
                 total = total + v.sum()
                 us.append(uh)
                 ibs.append(ib)
             u_hats.append(jnp.stack(us, axis=1))
             I_bars.append(jnp.stack(ibs, axis=1))
         if matched:
-            assert pb.ratio is not None
             lr = (log_ratio_match_padded(I_bars, aux["ratio"], caps[0], caps[0] + caps[1]) if caps is not None
-                  else log_ratio_match(I_bars, pb.ratio))
-            total = total + pb.temper * lr
+                  else log_ratio_match(I_bars, ratio))
+            total = total + temper * lr
         return total, u_hats
 
-    return DataTerm(jax.jit(F), _aux(pb, caps), caps, warm)
+    return jax.jit(F)
 
 
-def ratio_gains(problem: Problem, S, psi=None) -> list[np.ndarray]:
+@lru_cache(maxsize=8)  # one term per problem (hashed by identity); a round uses a few
+def data_term(problem: Problem, warm: bool = False) -> DataTerm:
+    r"""Compiled :math:`F(S, \hat u_0)` over all passes: (value, :math:`\hat u` per pass (n, 2)).
+
+    :math:`\hat u_0` may be None (cold modes). With `warm`,
+    each ping-side's log-kappa mode starts from
+    :math:`\hat u_0` (per pass (n, 2), e.g. the previous evaluation's) and takes only a few
+    Newton steps, which is enough within a Gauss--Newton loop where the modes move little.
+    With held ratio shapes the match's arrays are padded to a capacity (`DataTerm.rebind`).
+    """
+    pb = problem
+    matched = pb.ratio is not None and pb.ratio.n_units > 0
+    caps = None
+    if matched and pb.ratio.shape is not None:
+        caps = (int(pb.ratio.n_units * RATIO_CAPACITY) + 16, int(pb.ratio.n_cells * RATIO_CAPACITY) + 16)
+    core = _data_core(pb.theta, float(pb.temper), int(pb.mode_grid), float(pb.dr), matched, pb.ratio_gain is not None,
+                      caps, warm, pb.ratio if matched and caps is None else None)
+    return DataTerm(core, _aux(pb, caps), caps, warm)
+
+
+@lru_cache(maxsize=16)
+def _mode_jit(theta: Theta, side: int, dr: float, temper: float, mode_grid: int):
+    """Compiled per-ping-side log-kappa modes of one side (`ratio_gains`), for these constants (theta by identity)."""
+    return jax.jit(jax.vmap(lambda yy, SS, aa, oo: mode(theta, side, dr, yy, SS, aa, offset=oo, temper=temper,
+                                                        grid=mode_grid)[0]))
+
+
+def ratio_gains(problem: Problem, S) -> list[np.ndarray]:
     r"""Per pass (n, 2): each ping-side's log-kappa at its mode over all its scored bins, at the render S.
 
     The mode is the ping factor's (`bbf.ping.factor.mode`, with the problem's transmit-power offset,
@@ -407,13 +323,8 @@ def ratio_gains(problem: Problem, S, psi=None) -> list[np.ndarray]:
     gradients of :math:`10^5` per meter with no curvature behind them.
     """
     pb = problem
-    th = with_psi(pb.theta, _psi(pb, psi))
     offsets = ([np.zeros(y.shape[0]) for y in pb.y] if pb.kappa_offset is None else pb.kappa_offset)
-
-    def one(yy, SS, aa, oo, side):
-        return mode(th, side, pb.dr, yy, SS, aa, offset=oo, temper=pb.temper, grid=pb.mode_grid)[0]
-
-    f = [jax.jit(jax.vmap(lambda yy, SS, aa, oo, side=side: one(yy, SS, aa, oo, side))) for side in (0, 1)]
+    f = [_mode_jit(pb.theta, side, float(pb.dr), float(pb.temper), int(pb.mode_grid)) for side in (0, 1)]
     out = []
     for y, Sp, ua, off in zip(pb.y, S, pb.uses_all(), offsets, strict=True):
         g = np.zeros(y.shape[:2])
@@ -424,13 +335,13 @@ def ratio_gains(problem: Problem, S, psi=None) -> list[np.ndarray]:
     return out
 
 
-def ratio_means(problem: Problem, S, gains, psi=None) -> list[np.ndarray]:
+def ratio_means(problem: Problem, S, gains) -> list[np.ndarray]:
     r"""Per pass (n, 2, B): the predicted means :math:`\bar I_b` the ratio match sees, at the render S and gains (n, 2) per pass.
 
     As the data term's: the ping factor's mean with the background law at each ping's transmit power.
     """
     pb = problem
-    th = with_psi(pb.theta, _psi(pb, psi))
+    th = pb.theta
     offsets = ([np.zeros(y.shape[0]) for y in pb.y] if pb.kappa_offset is None else pb.kappa_offset)
     out = []
     for Sp, g, off in zip(S, gains, offsets, strict=True):
@@ -440,25 +351,22 @@ def ratio_means(problem: Problem, S, gains, psi=None) -> list[np.ndarray]:
     return out
 
 
-def data_vjp(problem: Problem, d, g_S: list[np.ndarray], psi=None, xi=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    r"""Gradients of :math:`\sum g_S \cdot S(d, \psi, \xi)` in d (n,), :math:`\psi` (2, 3) and :math:`\xi` (n,), chunked over pings."""
+def data_vjp(problem: Problem, d, g_S: list[np.ndarray]) -> np.ndarray:
+    r"""Gradient (n,) of :math:`\sum g_S \cdot S(d)` in d, chunked over pings."""
     pb = problem
     f = _vjp_jit(_key(pb))
-    d, psi, xi = jnp.asarray(d), _psi(pb, psi), _xi(pb, xi)
-    grad, grad_psi, grad_xi = np.zeros(pb.mesh.n_vertices), np.zeros((2, 3)), np.zeros(pb.mesh.n_vertices)
+    d, psi, xi = jnp.asarray(d), _psi(pb), _xi(pb, None)
+    grad = np.zeros(pb.mesh.n_vertices)
     for poses, g in zip(pb.poses, g_S):
         for idx, padded in _chunks(len(poses), pb.chunk):
             gc = np.zeros((pb.chunk, 2, pb.n_bins))
             gc[: len(idx)] = g[idx]
-            gd, gp, gx = f(d, jnp.asarray(poses[padded]), psi, xi, jnp.asarray(gc))
-            grad += np.asarray(gd)
-            grad_psi += np.asarray(gp)
-            grad_xi += np.asarray(gx)
-    return grad, grad_psi, grad_xi
+            grad += np.asarray(f(d, jnp.asarray(poses[padded]), psi, xi, jnp.asarray(gc)))
+    return grad
 
 
-def _args(S, u0, psi):
-    return ([jnp.asarray(s) for s in S], None if u0 is None else [jnp.asarray(x) for x in u0], psi)
+def _args(S, u0):
+    return ([jnp.asarray(s) for s in S], None if u0 is None else [jnp.asarray(x) for x in u0])
 
 
 def _first_return(problem: Problem, d):
@@ -479,58 +387,48 @@ def _horizon(problem: Problem, d, rows: bool = True):
     return val, grad, None if A is None else (A, W)
 
 
-def value_and_grad(problem: Problem, d, beta, F=None, u0=None, psi=None, S=None, xi=None):
-    r""":math:`\ell(d, \beta, \psi, \xi)`, its gradient (d, :math:`\beta`), and the data term's details.
+def value_and_grad(problem: Problem, d, beta, F=None, u0=None, S=None):
+    r""":math:`\ell(d, \beta)`, its gradient (d, :math:`\beta`), and the data term's details.
 
     F: a `data_term(problem)` to reuse (it is jitted once per problem), or a warm one
-    (`data_term(problem, warm=True)`) together with u0, the log-kappa modes to start from;
-    psi: the sonar parameters (2, 3), default theta's; xi: the log-reflectivity field (n,),
-    default 0. details hold the rendered S, :math:`\hat u` per pass, the data term's value and its
+    (`data_term(problem, warm=True)`) together with u0, the log-kappa modes to start from.
+    details hold the rendered S, :math:`\hat u` per pass, the data term's value and its
     gradient in d (`grad_d_data`), `u_ratio`, the ratio match's gains per pass (n, 2) or None without it
-    (`ggn.assemble` needs them), and
-    `grad_psi` and `grad_xi`, the gradients in :math:`\psi` and :math:`\xi` (including their priors
-    when they are unknowns), and `first_return` and `horizon`, those factors' GGN rows and weights
-    (`ggn.assemble`) or None. S: the render at (d, :math:`\psi`, :math:`\xi`) if already done.
+    (`ggn.assemble` needs them), and `first_return` and `horizon`, those factors' GGN rows and weights
+    (`ggn.assemble`) or None. S: the render at d if already done.
     """
     F = data_term(problem) if F is None else F
-    psi = _psi(problem, psi)
-    S = render(problem, d, psi, xi) if S is None else S
-    (val, u_hats), (g_S, g_psi_F) = jax.value_and_grad(F, argnums=(0, 2), has_aux=True)(*_args(S, u0, psi))
-    grad_d, g_psi_S, g_xi_S = data_vjp(problem, d, [np.asarray(g) for g in g_S], psi, xi)
+    S = render(problem, d) if S is None else S
+    (val, u_hats), g_S = jax.value_and_grad(F, has_aux=True)(*_args(S, u0))
+    grad_d = data_vjp(problem, d, [np.asarray(g) for g in g_S])
     gd_prior, gb_prior = problem.prior.grad(np.asarray(d), np.asarray(beta))
-    lp_psi, g_psi_prior = problem.psi_log_prior(psi)
-    lp_xi, g_xi_prior = problem.xi_log_prior(_xi(problem, xi))
     lp_fr, g_fr, fr = _first_return(problem, d)
     lp_hz, g_hz, hz = _horizon(problem, d)
-    value = float(val) + problem.prior.log_density(np.asarray(d), np.asarray(beta)) + lp_psi + lp_xi + lp_fr + lp_hz
+    value = float(val) + problem.prior.log_density(np.asarray(d), np.asarray(beta)) + lp_fr + lp_hz
     u_ratio = None
     if problem.ratio is not None:  # the ratio match's gains: the held ones, else their modes at this render
         u_ratio = ([np.asarray(g, dtype=float) for g in problem.ratio_gain] if problem.ratio_gain is not None
-                   else ratio_gains(problem, S, psi))
+                   else ratio_gains(problem, S))
     details = {"S": S, "u": [np.asarray(u) for u in u_hats], "u_ratio": u_ratio, "data": float(val), "grad_d_data": grad_d,
-               "grad_psi": np.asarray(g_psi_F) + g_psi_S + g_psi_prior, "grad_xi": g_xi_S + g_xi_prior,
                "first_return": fr, "first_return_value": lp_fr, "horizon": hz, "horizon_value": lp_hz}
     return value, (grad_d + gd_prior + g_fr + g_hz, gb_prior), details
 
 
-def value(problem: Problem, d, beta, F=None, u0=None, psi=None, keep: dict | None = None, xi=None,
-          footprints: bool = False) -> float:
-    r""":math:`\ell(d, \beta, \psi, \xi)` alone: one render and the data term, no gradient (warm with u0, as `value_and_grad`).
+def value(problem: Problem, d, beta, F=None, u0=None, keep: dict | None = None, footprints: bool = False) -> float:
+    r""":math:`\ell(d, \beta)` alone: one render and the data term, no gradient (warm with u0, as `value_and_grad`).
 
     keep: a dict that receives the render as "S", to pass on to `value_and_grad` at the same point, and
     with `footprints` the bins' footprints from the same render as "fp" (`render_footprints`), for a new
     ratio assignment there.
     """
     F = data_term(problem) if F is None else F
-    psi = _psi(problem, psi)
     if footprints:
-        S, fp = render_footprints(problem, d, psi, xi)
+        S, fp = render_footprints(problem, d)
     else:
-        S, fp = render(problem, d, psi, xi), None
+        S, fp = render(problem, d), None
     if keep is not None:
         keep["S"] = S
         keep["fp"] = fp
-    val, _ = F(*_args(S, u0, psi))
+    val, _ = F(*_args(S, u0))
     return (float(val) + problem.prior.log_density(np.asarray(d), np.asarray(beta))
-            + problem.psi_log_prior(psi)[0] + problem.xi_log_prior(_xi(problem, xi))[0]
             + _first_return(problem, d)[0] + _horizon(problem, d, rows=False)[0])

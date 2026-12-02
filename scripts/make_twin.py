@@ -25,7 +25,6 @@ from theta_io import theta_from
 from bbf.inference.multiscale import coarsen_pass
 from bbf.inference.objective import Problem, render
 from bbf.io import load_depths
-from bbf.match import Reflectivity
 from bbf.ping import Theta, u_grid
 from bbf.ping.factor import background, bin_ranges, log_gain
 
@@ -50,7 +49,7 @@ def main():
     rng = np.random.default_rng(args.seed)
     K = args.level
 
-    passes = load_passes(args.passes, None)
+    passes = load_passes(args.passes)
     mesh, d, ex = load_depths(args.truth)
     xi = ex["xi"]
     br = np.load(args.beam_response)
@@ -59,8 +58,8 @@ def main():
     pb = Problem(mesh=mesh, prior=None, theta=th_c, poses=[p.local_poses(mesh.origin) for p in cp], y=[p.y for p in cp],
                  labels=[np.zeros((p.n_pings, 2, p.n_bins // th_c.block), bool) for p in cp],
                  u=u_grid(cp[0].n_bins, cp[0].dr, du=max(0.005, cp[0].dr / 3)),
-                 dr=cp[0].dr, chunk=args.chunk, refl=Reflectivity(mesh, 2.0, 1.0))
-    S = render(pb, d, None, xi)
+                 dr=cp[0].dr, chunk=args.chunk)
+    S = render(pb, d, xi=xi)
     log(f"rendered {sum(len(s) for s in S)} pings at the truth on means of {K} bins ({cp[0].dr * 100:.1f} cm)")
 
     full = Theta(noise=TVG.NOISE, L=L_SHAPE, eps=EPS, eta=10 * TVG.NOISE, zeta=100 * TVG.NOISE, ell=2.0,

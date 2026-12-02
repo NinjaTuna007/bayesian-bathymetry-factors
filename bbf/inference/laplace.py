@@ -1,9 +1,8 @@
 r"""Laplace approximation: posterior variances of the depths from the Gauss--Newton precision.
 
 At the mode, the posterior of all unknowns is approximated by :math:`\mathcal{N}(\hat z, H^{-1})`
-with :math:`H` the augmented GGN precision (`bbf.inference.ggn`). Because :math:`u = \log\kappa` and
-the log-reflectivity field :math:`\xi` are rows of :math:`H`, the marginal of :math:`d` in :math:`H^{-1}`
-already integrates them out. The variances :math:`[H^{-1}]_{ii}` are estimated without forming :math:`H^{-1}`, by
+with :math:`H` the augmented GGN precision (`bbf.inference.ggn`). Because :math:`u = \log\kappa` are rows
+of :math:`H`, the marginal of :math:`d` in :math:`H^{-1}` already integrates them out. The variances :math:`[H^{-1}]_{ii}` are estimated without forming :math:`H^{-1}`, by
 Rao--Blackwellised Monte Carlo (Sidén, Lindgren, Bolin, Villani 2018): with samples
 :math:`x \sim \mathcal{N}(0, H^{-1})` from the Cholesky factor,
 
@@ -41,28 +40,18 @@ def marginal_variances(H, n_samples: int = 200, rng=None) -> np.ndarray:
     return 1.0 / Hd + np.mean(m**2, axis=1)
 
 
-def laplace(problem: Problem, d, beta, J, n_samples: int = 200, rng=None, Jb=None, psi=None, xi=None) -> dict:
-    r"""Posterior standard deviations at the mode (d, :math:`\beta`, :math:`\psi`, :math:`\xi`) with frozen Jacobians J (and Jb).
+def laplace(problem: Problem, d, beta, J, n_samples: int = 200, rng=None) -> dict:
+    r"""Posterior standard deviations at the mode (d, :math:`\beta`) with frozen Jacobians J.
 
-    Returns the depth standard deviations (n,), those of :math:`\beta` (3, or 1),, of :math:`\psi` (2, 3)
-    when it is free (zero for its held components), of :math:`\xi` (n,) when the problem has the field, and the augmented
-    precision H it came from (undamped) with `free`, the mask of its rows that are unknowns (held
-    sonar parameters are not). With the ratio match, its curvature is that of the problem's
-    held cells, shapes and gains (`ggn.assemble`).
+    Returns the depth standard deviations (n,), those of :math:`\beta` (1), and the augmented precision H
+    they came from (undamped) with `free`, the mask of its rows that are unknowns (all of them). With the
+    ratio match, its curvature is that of the problem's held cells, shapes and gains (`ggn.assemble`).
     """
-    _, _, det = value_and_grad(problem, d, beta, psi=psi, xi=xi)
-    H = ggn.assemble(problem, J, det["S"], det["u"], Jb=Jb, psi=psi, fr=det["first_return"], hz=det["horizon"],
+    _, _, det = value_and_grad(problem, d, beta)
+    H = ggn.assemble(problem, J, det["S"], det["u"], fr=det["first_return"], hz=det["horizon"],
                      prior=problem.prior.at(d, beta), u_ratio=det["u_ratio"])
     lay = ggn.layout(problem)
-    free = np.ones(lay["size"], bool)
-    if problem.free_psi and problem.psi_held is not None:
-        free[lay["psi"]:lay["psi"] + 6] = ~np.asarray(problem.psi_held, bool).ravel()
-    var = np.zeros(lay["size"])  # held sonar parameters are known: no variance, and conditioned on
-    var[free] = marginal_variances(sp.csr_matrix(H)[free][:, free], n_samples, rng)
-    n, ib, ip = lay["n"], lay["beta"], lay["psi"]
-    out = {"sd_d": np.sqrt(var[:n]), "sd_beta": np.sqrt(var[ib:ib + lay["n_beta"]]), "H": H, "free": free}
-    if problem.refl is not None:
-        out["sd_xi"] = np.sqrt(var[lay["xi"]:lay["xi"] + n])
-    if problem.free_psi:
-        out["sd_psi"] = np.sqrt(var[ip:ip + 6]).reshape(2, 3)
-    return out
+    var = marginal_variances(H, n_samples, rng)
+    n, ib = lay["n"], lay["beta"]
+    return {"sd_d": np.sqrt(var[:n]), "sd_beta": np.sqrt(var[ib:ib + lay["n_beta"]]), "H": H,
+            "free": np.ones(lay["size"], bool)}

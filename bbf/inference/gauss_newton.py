@@ -2,15 +2,11 @@ r"""Inner loop: Gauss--Newton ascent of the log posterior with the labels held f
 
 Each step solves :math:`(H + \lambda D)\,\delta = g` with the augmented GGN matrix :math:`H`
 (`bbf.inference.ggn`), factorised by CHOLMOD, where :math:`g` is the exact gradient in
-:math:`(d, \xi, \beta)` and zero in :math:`u` (they sit at their modes), and :math:`D` is diagonal. The
+:math:`(d, \beta)` and zero in :math:`u` (they sit at their modes), and :math:`D` is diagonal. The
 weights are recomputed every step, and so are the Jacobians when the caller gives `relin`;
-otherwise they stay frozen. With :math:`\psi` free (`Problem.psi_prior`) it is stepped too, with
-the beam derivatives of :math:`S` handled like :math:`J`; its components in `Problem.psi_held` stay
-where they are. The log-reflectivity field :math:`\xi` (`Problem.refl`) is stepped with the depths,
-in the same solve.
+otherwise they stay frozen.
 
-Trust region. No vertex may move by more than `D_MAX_STEP` in depth or `XI_MAX_STEP` in :math:`\xi`
-in one step, and :math:`\psi` by no more than `PSI_MAX_STEP`. A bin far brighter than predicted,
+Trust region. No vertex may move by more than `D_MAX_STEP` in depth in one step. A bin far brighter than predicted,
 :math:`y \gg \bar I`, has the gradient :math:`L (y / \bar I - 1)` in :math:`\log \bar I` against the
 Fisher curvature :math:`L`, so the Gauss--Newton step overshoots by :math:`e^{\Delta} / \Delta` for a
 deficit of :math:`\Delta` log units; and where the beam barely sees the seabed a vertex has a
@@ -18,22 +14,15 @@ gradient but next to no curvature, and a step there was seen to move single vert
 on the real data. The limits are kept by the damping, not by clipping the step, so the step
 stays a damped Gauss--Newton direction whose gain the quadratic model predicts:
 
-* :math:`D` is the diagonal of :math:`H`, raised for every depth and :math:`\xi` to at least :math:`|g_i|`
-  over the limit, so that at :math:`\lambda = 1` the gradient alone moves no vertex beyond it, and for
-  every depth also to the median diagonal of the vertices the data reach (the field is left its
-  own diagonal: with that floor its weakly seen half crawled, and the fit from zero at the start
-  depths reached a standard deviation of 0.4 in six steps where 1.4 was to be had);
-  :math:`\psi`, whose diagonal sums over every bin and is no scale for it, is damped by :math:`|g_i|`
-  over its limit alone;
+* :math:`D` is the diagonal of :math:`H`, raised for every depth to at least :math:`|g_i|`
+  over the limit, so that at :math:`\lambda = 1` the gradient alone moves no vertex beyond it, and
+  also to the median diagonal of the vertices the data reach;
 * :math:`\lambda` is raised until the largest step is inside the limits;
 * with :math:`m(\delta) = g^\top \delta - \tfrac{1}{2} \delta^\top (H_{xx} - H_{xu} H_{uu}^{-1} H_{ux}) \delta`
   the gain the model predicts for the step in the variables :math:`x` other than :math:`u` (the
   :math:`u` are re-optimised by every evaluation, and :math:`H_{uu}` is diagonal), a step is accepted
   when the exact objective rises, and :math:`\lambda` follows the ratio :math:`\rho` of the actual to the
   predicted gain: times 4 below 0.25 and after a rejected step, over 3 above 0.75.
-
-:math:`\psi` is also kept within `PSI_LO`..`PSI_HI`: on the real data a single step moved a beam
-centre by :math:`26^\circ` and sent a beam width negative.
 
 The model and the gradient must describe the same objective: every path from the unknowns to the
 log posterior that the gradient follows needs rows in :math:`H`. With the ratio match
@@ -51,14 +40,8 @@ from sksparse.cholmod import CholmodNotPositiveDefiniteError, cho_factor
 
 from bbf.inference import ggn
 from bbf.inference.objective import Problem, data_term, value, value_and_grad
-from bbf.ping.theta import psi_of
 
-XI_MAX_STEP = 2.0  # largest change of a vertex's log reflectivity in one step
 D_MAX_STEP = 1.0  # largest change of a vertex's depth (m) in one step
-# per side (beam centre, beam width, linear gain): the largest change in one step, and the bounds
-PSI_MAX_STEP = np.array([np.radians(3.0), np.radians(5.0), 0.1])
-PSI_LO = np.array([np.radians(5.0), np.radians(10.0), -1.0])
-PSI_HI = np.array([np.radians(85.0), np.radians(120.0), 2.0])
 
 COARSE_MAX_STEP = 2.0  # largest change of a vertex's depth (m) in one coarse step
 COARSE_CAP_QUANTILE = 0.95  # the coarse step is scaled by this quantile of its |dd| on reached vertices, not the max
@@ -87,14 +70,14 @@ def coarse_basis(mesh, spacing: float) -> sp.csc_matrix:
 
 
 def coarse_step(H, g, P, lay: dict, ridge: float = 1e-6) -> np.ndarray:
-    r"""Newton step (size,) in the depths :math:`P c`, the trend and the :math:`u`; the field and :math:`\psi` stay.
+    r"""Newton step (size,) in the depths :math:`P c`, the trend and the :math:`u`.
 
     Solves :math:`Q^\top H Q\, q = Q^\top g` with :math:`Q = \operatorname{diag}(P, I_\beta, I_u)`, undamped but for a
     relative ridge: the damping of the full step, which is on the diagonal of :math:`H`, holds back
     directions whose curvature is small against that diagonal, and a smooth change of many depths
     is one (each vertex's gradient is small, their sum is not).
     """
-    n, ib, ip = lay["n"], lay["beta"], lay["psi"]
+    n, ib, ip = lay["n"], lay["beta"], lay["size"]
     keep = np.concatenate([np.arange(n), np.arange(ib, ip)])
     m = P.shape[1]
     Q = sp.block_diag([P, sp.identity(ip - ib)], format="csc")
@@ -110,7 +93,7 @@ def coarse_step(H, g, P, lay: dict, ridge: float = 1e-6) -> np.ndarray:
 
 def predicted_gain(H, g, delta, lay: dict) -> float:
     r""":math:`m(\delta)` of the module docstring for the part of delta outside :math:`u` (its :math:`u` part is ignored)."""
-    iu, ip = lay["u"], lay["psi"]
+    iu, ip = lay["u"], lay["size"]
     dx = delta.copy()
     dx[iu:ip] = 0.0
     Hd = H @ dx
@@ -118,17 +101,12 @@ def predicted_gain(H, g, delta, lay: dict) -> float:
     return float(g @ dx - 0.5 * (dx @ Hd - r @ (r / H.diagonal()[iu:ip])))
 
 
-def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_depths: bool = False,
-                 max_iter: int = 10, tol: float = 1e-5, lam: float = 1e-3, max_tries: int = 10, relin=None,
-                 coarse=None, reassign=None, log=print):
-    r"""Ascend :math:`\ell` from (d, :math:`\beta`, :math:`\psi`, :math:`\xi`); returns (d, :math:`\beta`, :math:`\psi`, :math:`\xi`, history).
+def gauss_newton(problem: Problem, d, beta, J, max_iter: int = 10, tol: float = 1e-5, lam: float = 1e-3,
+                 max_tries: int = 10, relin=None, coarse=None, reassign=None, log=print):
+    r"""Ascend :math:`\ell` from (d, :math:`\beta`); returns (d, :math:`\beta`, history).
 
-    J: per-ping-side Jacobians J[p][t][c], taken at the start (with the :math:`\xi` columns
-    when the problem has the field, and then rescaled with :math:`S` as it moves, see `ggn.assemble`); Jb: beam derivatives of S (`objective.beam_jacobian`), needed when
-    :math:`\psi` is free; psi, xi: their starts (default theta's; zero). hold_depths: keep
-    (d, :math:`\beta`) where they are and fit the rest, e.g. the reflectivity a seabed implies.
-    relin: a function (d, :math:`\psi`, :math:`\xi`) returning (J, Jb) there, called after every accepted
-    step; without it J and Jb stay frozen for the whole loop.
+    J: per-ping-side Jacobians J[p][t][c], taken at the start. relin: a function d -> J there, called after
+    every accepted step; without it J stays frozen for the whole loop.
     coarse: grid spacing (m), or a sequence of spacings taken in turn (a ladder, e.g. 16, 8, 4, 2: each
     scale of tilt gets a step of its own), of a coarse step taken on every other iteration (from the first) in
     place of the damped one (`coarse_step`): scaled so that the `COARSE_CAP_QUANTILE` quantile of
@@ -149,49 +127,30 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
     F = data_term(problem)
     Fw = data_term(problem, warm=True)  # log-kappa modes warm-started from the last evaluation
     lay = ggn.layout(problem)
-    n, ix, ib, nb, ip = lay["n"], lay["xi"], lay["beta"], lay["n_beta"], lay["psi"]
-    free, field = problem.free_psi, problem.refl is not None
-    psi = np.asarray(psi_of(problem.theta) if psi is None else psi, dtype=float).copy()
-    xi = np.zeros(n) if xi is None else np.asarray(xi, dtype=float).copy()
+    n, ib, nb = lay["n"], lay["beta"], lay["n_beta"]
     d, beta = np.asarray(d, dtype=float).copy(), np.asarray(beta, dtype=float).copy()
-    move = np.ones(lay["size"], bool)  # the variables this loop steps
-    if hold_depths:
-        move[:n] = move[ib:ib + nb] = False
-    if free and problem.psi_held is not None:
-        move[ip:ip + 6] = ~np.asarray(problem.psi_held, bool).ravel()  # e.g. the gain, held at theta's
-    ell, (gd, gb), det = value_and_grad(problem, d, beta, F, psi=psi, xi=xi)
+    ell, (gd, gb), det = value_and_grad(problem, d, beta, F)
     if not np.isfinite(ell):
         raise FloatingPointError(f"log posterior is {ell} at the start")
-    S0 = det["S"] if field else None  # J is taken at the start: with the field its rows follow S (`ggn.assemble`)
     prior_diag = problem.prior.joint_precision().diagonal()[:n]
-    psi_limit = np.tile(PSI_MAX_STEP, 2)
     # one basis per spacing: the coarse iterations go through them in turn, largest scale first
-    ladder = [] if coarse is None or hold_depths else [coarse_basis(problem.mesh, float(c)) for c in np.atleast_1d(coarse)]
+    ladder = [] if coarse is None else [coarse_basis(problem.mesh, float(c)) for c in np.atleast_1d(coarse)]
     history: list[dict] = [{"ell": ell, "lam": lam, "step": 0.0, "time": 0.0}]
     log(f"  GN start: ell = {ell:.1f}")
     for it in range(max_iter):
         t0 = time.time()
         # the prior's curvature where the depths are: its heavy-tailed slope factor, if any, is reweighted
-        H = ggn.assemble(problem, J, det["S"], det["u"], Jb=Jb, psi=psi, S0=S0, fr=det["first_return"],
-                         hz=det["horizon"], prior=problem.prior.at(d, beta), u_ratio=det["u_ratio"])
+        H = ggn.assemble(problem, J, det["S"], det["u"], fr=det["first_return"], hz=det["horizon"],
+                         prior=problem.prior.at(d, beta), u_ratio=det["u_ratio"])
         g = np.zeros(lay["size"])
         g[:n], g[ib:ib + nb] = gd, gb
-        if field:
-            g[ix:ix + n] = det["grad_xi"]
-        if free:
-            g[ip:ip + 6] = det["grad_psi"].ravel()
-        g[~move] = 0.0
         scale = np.maximum(H.diagonal(), 1e-12)  # the diagonal D of the damping
         reach = scale[:n] > 2.0 * prior_diag  # vertices the data reach
         typical = np.median(scale[:n][reach]) if reach.any() else 0.0
         scale[:n] = np.maximum(np.maximum(scale[:n], typical), np.abs(g[:n]) / D_MAX_STEP)
-        if field:
-            scale[ix:ix + n] = np.maximum(scale[ix:ix + n], np.abs(g[ix:ix + n]) / XI_MAX_STEP)
-        if free:
-            scale[ip:ip + 6] = np.abs(g[ip:ip + 6]) / psi_limit
         accepted, new, pred, trial = False, ell, 0.0, {}
         coarse_note = ""
-        dd, db, dp, dx = np.zeros(n), np.zeros(nb), np.zeros((2, 3)), np.zeros(n)
+        dd, db = np.zeros(n), np.zeros(nb)
         kind = "GN"
         P = ladder[(it // 2) % len(ladder)] if ladder else None
         if P is not None and it % 2 == 0:
@@ -213,8 +172,8 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
                                f"{clipped} clipped")
                 for _ in range(4):
                     pred = predicted_gain(H, g, delta, lay)
-                    new = value(problem, d + delta[:n], beta + delta[ib:ib + nb], Fw, u0=det["u"], psi=psi, keep=trial, xi=xi,
-                                     footprints=reassign is not None)
+                    new = value(problem, d + delta[:n], beta + delta[ib:ib + nb], Fw, u0=det["u"], keep=trial,
+                                footprints=reassign is not None)
                     if np.isfinite(new) and new > ell:
                         accepted, kind = True, "coarse"
                         dd, db = delta[:n], delta[ib:ib + nb]
@@ -226,32 +185,19 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
             if accepted or tries >= max_tries:
                 break
             Hd = sp.csc_matrix(H + sp.diags(lam * scale))
-            if not move.all():
-                Hd = sp.csc_matrix(sp.csr_matrix(Hd[:, move])[move])
             try:
-                delta = np.zeros(lay["size"])
-                delta[move] = cho_factor(Hd).solve(g[move])
+                delta = cho_factor(Hd).solve(g)
             except CholmodNotPositiveDefiniteError:
                 lam *= 10.0  # treat as a rejected step: more damping
                 tries += 1
                 continue
             big = float(np.max(np.abs(delta[:n]))) / D_MAX_STEP
-            if field:
-                big = max(big, float(np.max(np.abs(delta[ix:ix + n]))) / XI_MAX_STEP)
-            if free:
-                big = max(big, float(np.max(np.abs(delta[ip:ip + 6]) / psi_limit)))
             if big > 1.0 and lam < 1e8:
                 lam *= 2.0 if big < 4.0 else 4.0
                 continue
             dd, db = delta[:n], delta[ib:ib + nb]
-            if field:
-                dx = delta[ix:ix + n]
-            if free:
-                dp = np.clip(psi + delta[ip:ip + 6].reshape(2, 3), PSI_LO, PSI_HI) - psi
-                delta[ip:ip + 6] = dp.ravel()
             pred = predicted_gain(H, g, delta, lay)
-            new = value(problem, d + dd, beta + db, Fw, u0=det["u"], psi=psi + dp, keep=trial, xi=xi + dx,
-                         footprints=reassign is not None)
+            new = value(problem, d + dd, beta + db, Fw, u0=det["u"], keep=trial, footprints=reassign is not None)
             if not np.isfinite(new):
                 log(f"  GN {it}: non-finite trial value at lambda = {lam:.1e}; damping more")
             elif new > ell:
@@ -262,18 +208,16 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
         if not accepted:
             log(f"  GN {it}: no ascent with lambda up to {lam:.1e}; stopping")
             break
-        d, beta, psi, xi = d + dd, beta + db, psi + dp, xi + dx
+        d, beta = d + dd, beta + db
         gain = new - ell
         rho = gain / pred if pred > 0 else np.nan
         if relin is not None:
-            J, Jb = relin(d, psi, xi)
+            J = relin(d)
         if reassign is not None:  # a new ratio assignment at the accepted depths, from the trial's own render
             problem = reassign(problem, d, trial["S"], trial["fp"])
             F, Fw = F.rebind(problem), Fw.rebind(problem)
-        ell, (gd, gb), det = value_and_grad(problem, d, beta, Fw, u0=det["u"], psi=psi, S=trial["S"], xi=xi)
+        ell, (gd, gb), det = value_and_grad(problem, d, beta, Fw, u0=det["u"], S=trial["S"])
         jump = ell - new  # the change of objective the new assignment makes at the same point (0 without one)
-        if relin is not None and field:
-            S0 = det["S"]
         used = lam
         if kind == "coarse":
             lam = used_lam  # the damping belongs to the full step
@@ -282,13 +226,10 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
         elif rho > 0.75:
             lam = max(lam / 3.0, 1e-8)
         step = float(np.max(np.abs(dd)))
-        history.append({"ell": ell, "lam": used, "step": step, "time": time.time() - t0, "psi": psi.copy(),
+        history.append({"ell": ell, "lam": used, "step": step, "time": time.time() - t0,
                         "gain": gain, "pred": pred, "rho": rho, "data": det["data"],
                         "first_return": det["first_return_value"]})
-        extra = (f", beam {np.degrees(psi[:, 0]).round(1)}/{np.degrees(psi[:, 1]).round(1)} deg, "
-                 f"g1 {psi[:, 2].round(3)} dB/m") if free else ""
-        if field:
-            extra += f", xi sd {xi.std():.2f}"
+        extra = ""
         if kind == "coarse":
             extra += f", coarse {spacing:g} m, rms dd {float(np.sqrt(np.mean(dd**2))):.3f} m{coarse_note}"
         if reassign is not None:
@@ -297,4 +238,4 @@ def gauss_newton(problem: Problem, d, beta, J, Jb=None, psi=None, xi=None, hold_
             f"lambda = {used:.1e}{extra}, {time.time() - t0:.0f}s")
         if gain < tol * abs(ell):
             break
-    return d, beta, psi, xi, history
+    return d, beta, history

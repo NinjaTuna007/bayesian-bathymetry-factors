@@ -31,8 +31,6 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.special import gammaln
 
-from bbf import mesh as M
-from bbf.ping import render as Rn
 from bbf.ping.theta import NOISE_REF, Theta
 
 DB_TO_LOG_I = math.log(10) / 10  # gain in dB of amplitude to natural log of intensity
@@ -190,18 +188,3 @@ def log_ping_side(theta: Theta, side: int, dr: float, y, S, use=None):
     """
     use = jnp.ones(S.shape, dtype=bool) if use is None else jnp.asarray(use, dtype=bool)
     return laplace_ping_side(theta, side, dr, y, S, use)[0]
-
-
-def log_ping_factor(mesh: M.Mesh, d, pose, y, theta: Theta, u, dr: float, use=None):
-    r"""Log ping factor :math:`\log p(y_t \mid d, x_t)`, summed over port and starboard.
-
-    y: (2, n_bins) measured intensities (amplitude squared); u: horizontal curve samples
-    (K,); use: (2, n_bins) bins to include (default all). Differentiable in d and the pose.
-    """
-    y = jnp.asarray(y)
-    n_bins = y.shape[-1]
-    total = 0.0
-    for side in (0, 1):
-        S = Rn.unit_intensity(mesh, d, pose, side, theta, u, n_bins, dr)
-        total = total + log_ping_side(theta, side, dr, y[side], S, None if use is None else use[side])
-    return total

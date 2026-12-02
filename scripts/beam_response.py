@@ -79,7 +79,7 @@ def main():
     ap.add_argument("--out", type=Path, default=Path("runs/beam_response.npz"))
     ap.add_argument("--fig", type=Path, default=Path("figs/beam_response.png"))
     args = ap.parse_args()
-    passes = load_passes(args.passes, None)
+    passes = load_passes(args.passes)
     mesh, d, _ = load_depths(args.state)
     theta = Theta(noise=TVG.NOISE, L=L_SHAPE, eps=EPS, eta=10 * TVG.NOISE, zeta=100 * TVG.NOISE, ell=2.0,
                   log_kappa_mean=TVG.LOG_KAPPA_MEAN, log_kappa_std=2.0, gain_db=TVG.GAIN_DB,

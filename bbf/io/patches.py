@@ -1,16 +1,10 @@
-r"""Passes of side-scan pings with their poses, read from the prototype's patch cache.
+r"""Passes of side-scan pings with their poses (`Pass`), as `bbf.io.bags` reads them from the bags.
 
-The cache (``<bag>_patches.npz``) holds one or more named time windows (patches) of a bag,
-each a set of per-ping arrays keyed ``<name>/<field>``: raw ``port`` and ``starboard``
-amplitudes (n, B), bin 0 nearest the sonar; navigation ``x``, ``y`` (east and north of a
-local origin), ``alt`` (height), ``roll``, ``pitch``, ``yaw`` (NED/FRD, yaw clockwise
-from north) interpolated at ``t``, the bag's record time of each ping; the sonar's header
-stamps ``stamp_ns``; and the bin spacing ``range_res``. Record times are bursty, so the
-pings are retimed by their stamps (`retime`).
-The cache also holds the 3DSS bathymetry (``bathy_*``); `Pass` leaves it out, so inference
-cannot use it (diagnostic scripts read it themselves, `scripts/seabed_3dss.py`).
+Each pass holds per-ping intensities (n, 2, B), bin 0 nearest the sonar; poses (n, 6) as east, north,
+height, roll, pitch, yaw (NED/FRD, yaw clockwise from north); ping times; and the bin spacing. Record times
+are bursty, so the pings are retimed by the sonar's header stamps (`retime`). The 3DSS bathymetry is not
+part of a pass, so inference cannot use it.
 """
-import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -51,13 +45,6 @@ class Pass:
     def n_bins(self) -> int:
         return self.y.shape[-1]
 
-    def shifted(self, east: float, north: float) -> "Pass":
-        """The pass with every position moved by (east, north) meters: a horizontal offset of its navigation."""
-        poses = self.poses.copy()
-        poses[:, 0] += east
-        poses[:, 1] += north
-        return dataclasses.replace(self, poses=poses)
-
     def local_poses(self, origin) -> np.ndarray:
         """Poses with x, y relative to `origin` (e.g. a mesh's), for the mesh-local frame."""
         out = self.poses.copy()
@@ -85,22 +72,3 @@ def retime(t, stamp_ns, poses) -> tuple[np.ndarray, np.ndarray]:
     new = np.column_stack([np.interp(t_new, tt, pp[:, k]) for k in range(pp.shape[1])])
     new[:, 5] = (new[:, 5] + np.pi) % (2 * np.pi) - np.pi
     return t_new, new
-
-
-def load_patch(path, name: str, use_stamps: bool = True) -> Pass:
-    """Read patch `name` of a patch cache as a `Pass`.
-
-    use_stamps: time the pings by the sonar's header stamps (`retime`) where the cache has
-    them, instead of the bag's record times.
-    """
-    z = np.load(path)
-    f = {k.split("/", 1)[1]: z[k] for k in z.files if k.startswith(f"{name}/")}
-    if not f:
-        raise KeyError(f"no patch {name!r} in {path}")
-    poses = np.column_stack([f["x"], f["y"], f["alt"], f["roll"], f["pitch"], f["yaw"]]).astype(float)
-    t = f["t"].astype(float)
-    if use_stamps and "stamp_ns" in f:
-        t, poses = retime(t, f["stamp_ns"], poses)
-    y = np.stack([f["port"], f["starboard"]], axis=1).astype(float) ** 2
-    power = f["transmit_power"].astype(float) if "transmit_power" in f else None
-    return Pass(name=name, poses=poses, y=y, dr=float(f["range_res"]), t=t, power=power)

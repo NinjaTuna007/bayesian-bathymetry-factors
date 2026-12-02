@@ -1,4 +1,4 @@
-r"""The shadow factor: lit/shadow labels of range blocks against the predicted visibility.
+r"""Lit/shadow labels of range blocks, and the bins the intensity factors score.
 
 Each side's bins are grouped into blocks of :math:`B` bins (`Theta.block`). A block is
 labelled *lit* when its mean intensity over the floor without a seabed echo exceeds a threshold,
@@ -15,36 +15,16 @@ on real data a fitted gain that rose with range labelled nearly all of a side's 
 dark, which dropped it from the ping factor and left nothing to pull the gain back.
 Labels come from the data and are held fixed while the depths are refined.
 
-The predicted mean of that statistic is :math:`m_j = 1 + \kappa \bar S_j / N_c`, or with the
-measured floor :math:`m_j = 1 + \kappa\, \overline{g S}_j / F_{c,j}`, with :math:`\bar S_j` the block
-mean of the unit intensity (shadows included through the visibility). Moment-matching the block mean by :math:`\mathrm{Gam}(BL, \text{mean } m_j)`, the
-block passes the threshold with probability :math:`D(m_j) = 1 - P(BL, BL\,T/m_j)`, with :math:`P` the
-regularised lower incomplete gamma function. Blocks without a seabed echo are still lit at a
-rate :math:`p_0` from ringing, volume scatter and spikes, so (`lit_probability`)
-
-.. math::
-
-    p(\ell_j = \text{lit} \mid d) = p_0 + (1 - p_0) \frac{D(m_j) - p_\mathrm{fa}}{1 - p_\mathrm{fa}}.
-
-:math:`p_0` is best measured from the water column by range (`water_column_lit_rate`); by
-default it is :math:`\epsilon_B + (1 - \epsilon_B) p_\mathrm{fa}` with
-:math:`\epsilon_B = 1 - (1 - \epsilon_c)^B`. Weak echoes at far range have :math:`m_j` near one,
-so a dark block there is little evidence of shadow. Labels in the echo's gradual onset just
-before each first echo are left out (`onset_valid`).
-
-Only the dark blocks are scored, by :math:`\log(1 - p)`: the bins of a lit block are scored by
-the ping factor's gamma density, so scoring the lit label as well would
-count those intensities twice. Each intensity enters one likelihood term.
+Blocks without a seabed echo are still lit at a rate :math:`p_0` from ringing, volume scatter and
+spikes, measured from the water column by range (`water_column_lit_rate`). Labels in the echo's
+gradual onset just before each first echo are left out (`onset_valid`). The labels are scored by the
+horizon factor (`bbf.ping.horizon`), the lit blocks' bins by the ping factor.
 """
-import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.scipy.special import gammainc
 from scipy.special import gammaincinv
 from scipy.stats import gamma as gamma_dist
 
-from bbf import mesh as M
-from bbf.ping import render as Rn
 from bbf.ping.factor import background, bin_ranges, log_gain
 from bbf.ping.theta import Theta
 
@@ -152,68 +132,6 @@ def noise_lit_rate(theta: Theta, side: int, n_blocks: int) -> np.ndarray:
     return rate[:n_blocks]
 
 
-def lit_probability(S, log_kappa, theta: Theta, side: int, dr: float | None = None, offset=0.0,
-                    gain_ratio: jax.Array | float = 1.0):
-    r"""Predicted :math:`p(\ell_j = \text{lit} \mid d)` (n_blocks,) from the unit intensity S (n_bins,).
-
-    dr, offset: the bin spacing and the ping's log transmit power, needed only when the background
-    follows the range or the power (`bbf.ping.factor.background`); :math:`N_c` is then its block mean.
-
-    With :math:`D(m) = 1 - P(BL, BL\,T/m)` the chance that a block of mean ratio :math:`m` passes the
-    threshold (:math:`D(1) = p_\mathrm{fa}`) and :math:`p_0` the lit rate without a seabed echo,
-
-    .. math::
-
-        p = p_0 + (1 - p_0) \frac{D(m) - p_\mathrm{fa}}{1 - p_\mathrm{fa}},
-
-    which is :math:`p_0` where the seabed predicts nothing and tends to 1 for a strong echo.
-
-    gain_ratio (n_blocks,): the gain now over the gain the labels were thresholded with,
-    :math:`g(r_j) / g_\mathrm{label}(r_j)`. The statistic is :math:`y / (g_\mathrm{label} N)`, whose
-    predicted mean is that ratio times :math:`m`; without it a gain that grows after the labels were
-    taken makes dark blocks likelier (through a smaller :math:`\hat\kappa`) at no cost.
-
-    With the measured floor (`Theta.floor`), :math:`m` is taken against it and needs the bin spacing dr;
-    the labels then do not move with the gain, and gain_ratio is not used.
-    """
-    k = theta.block * theta.L
-    if theta.floor is not None:
-        if dr is None:
-            raise ValueError("lit_probability with a measured floor needs the bin spacing dr")
-        g = jnp.exp(log_gain(bin_ranges(S.shape[-1], dr), jnp.asarray(theta.gain_db)[side]))
-        nb = S.shape[-1] // theta.block
-        m = 1.0 + jnp.exp(log_kappa) * _blocks(g * S, theta.block) / jnp.asarray(_floor_side(theta, side, nb))
-    else:
-        if theta.noise_slope == 0.0 and theta.noise_power == 0.0:
-            noise = theta.at(side).noise
-        elif dr is None:
-            raise ValueError("the background follows the range or the power: pass dr")
-        else:
-            noise = _blocks(background(theta, side, bin_ranges(S.shape[-1], dr), offset), theta.block)
-        m = gain_ratio * (1.0 + jnp.exp(log_kappa) * _blocks(S, theta.block) / noise)
-    D = 1.0 - gammainc(k, k * threshold(theta) / m)
-    p0 = jnp.asarray(noise_lit_rate(theta, side, m.shape[-1]))
-    fa = theta.label_fa
-    return p0 + (1.0 - p0) * (D - fa) / (1.0 - fa)
-
-
-def log_shadow_side(theta: Theta, side: int, labels, S, log_kappa, valid=None, dr: float | None = None, offset=0.0,
-                    stop: bool = True, gain_ratio: jax.Array | float = 1.0):
-    r""":math:`\sum_j \log(1 - p_j)` over the valid dark blocks of one side; `log_kappa` is held fixed.
-
-    Lit blocks are left to the ping factor, which scores their intensities. dr, offset: as in
-    `lit_probability`. stop: hold `log_kappa` fixed in the derivative only (the value still moves
-    with it); False differentiates through it, so the gradient is that of the value. gain_ratio:
-    as in `lit_probability`.
-    """
-    p = lit_probability(S, jax.lax.stop_gradient(log_kappa) if stop else log_kappa, theta, side, dr, offset, gain_ratio)
-    p = jnp.clip(p, 1e-12, 1.0 - 1e-12)
-    dark = ~jnp.asarray(labels, dtype=bool)
-    if valid is not None:
-        dark = dark & jnp.asarray(valid, dtype=bool)
-    return jnp.sum(jnp.where(dark, jnp.log1p(-p), 0.0))
-
-
 def onset_valid(r0, n_blocks: int, block_dr: float, onset: float = 1.5, after: float = 0.0) -> np.ndarray:
     """Blocks (n, 2, n_blocks) to use: all but those within `onset` m before each ping-side's first echo r0 (n, 2)
     and, with `after`, within `after` m past it (the steep rise of the echo, whose prediction swings by orders of
@@ -261,21 +179,6 @@ def water_column_lit_rate(labels: list, r0: list, block_dr: float, onset: float 
         rate[: idx[0]] = rate[idx[0]]
         out[c] = np.clip(np.nan_to_num(rate, nan=fill), floor, 0.95)
     return out
-
-
-def log_shadow_factor(mesh: M.Mesh, d, pose, labels, theta: Theta, u, dr: float, n_bins: int, log_kappa,
-                      valid=None):
-    r"""Log shadow factor :math:`\sum_c \sum_{j\,\mathrm{dark}} \log(1 - p_{c,j})` of one ping.
-
-    labels: (2, n_blocks) from `block_labels`; log_kappa: (2,) reflectivity per side, e.g.
-    the ping factor's mode. Differentiable in d and the pose.
-    """
-    total = 0.0
-    for side in (0, 1):
-        S = Rn.unit_intensity(mesh, d, pose, side, theta, u, n_bins, dr)
-        total = total + log_shadow_side(theta, side, labels[side], S, log_kappa[side],
-                                        None if valid is None else valid[side], dr)
-    return total
 
 
 def ping_use(labels, n_bins: int, block: int, valid=None):

@@ -8,7 +8,7 @@ from .bags import (
            thin,
 )
 from .depths import load_depths, save_depths
-from .patches import Pass, load_patch, retime
+from .patches import Pass, retime
 
-__all__ = ["LOOKS_PER_PING", "Pass", "load_depths", "load_passes", "load_patch", "pick", "read_passes", "retime",
+__all__ = ["LOOKS_PER_PING", "Pass", "load_depths", "load_passes", "pick", "read_passes", "retime",
            "save_depths", "save_passes", "stack_pings", "thin"]

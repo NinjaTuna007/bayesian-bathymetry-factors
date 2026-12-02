@@ -34,7 +34,6 @@ from theta_io import theta_from  # noqa: E402
 from bbf.inference.multiscale import coarsen_pass  # noqa: E402
 from bbf.inference.objective import Problem, render  # noqa: E402
 from bbf.io import load_depths  # noqa: E402
-from bbf.match import Reflectivity  # noqa: E402
 from bbf.ping import u_grid  # noqa: E402
 from bbf.ping.factor import background, bin_ranges, log_gain  # noqa: E402
 
@@ -67,7 +66,7 @@ def main():
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
-    allp = load_passes(args.twin, None)
+    allp = load_passes(args.twin)
     zt = np.load(args.twin)
     mesh, dt, ext = load_depths(args.truth)
     _, df, exf = load_depths(args.fit)
@@ -85,11 +84,10 @@ def main():
         cp = coarsen_pass(ps, args.level)
         pb = Problem(mesh=mesh, prior=None, theta=th, poses=[cp.local_poses(mesh.origin)], y=[cp.y],
                      labels=[np.zeros((cp.n_pings, 2, cp.n_bins // th.block), bool)],
-                     u=u_grid(cp.n_bins, cp.dr, du=max(0.005, cp.dr / 3)), dr=cp.dr, chunk=32,
-                     refl=Reflectivity(mesh, 2.0, 1.0))
+                     u=u_grid(cp.n_bins, cp.dr, du=max(0.005, cp.dr / 3)), dr=cp.dr, chunk=32)
         r = np.asarray(bin_ranges(cp.n_bins, cp.dr))
         off = cp.log_power()
-        for name, S, u in (("truth", render(pb, dt, None, ext["xi"])[0], lk), ("fit", render(pb, df, None, None)[0], None)):
+        for name, S, u in (("truth", render(pb, dt, xi=ext["xi"])[0], lk), ("fit", render(pb, df)[0], None)):
             for c in (0, 1):
                 g = np.exp(np.asarray(log_gain(r, th.at(c).gain_db)))
                 bg = np.asarray(background(th, c, r[None, :], off[:, None]))
