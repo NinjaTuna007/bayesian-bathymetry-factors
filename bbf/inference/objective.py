@@ -35,6 +35,12 @@ Its predicted means are the ping factor's, :math:`\bar I_b = g_c(r_b) (e^{u} S_b
 background law in range and transmit power :math:`o` (`bbf.ping.factor.background`), at each
 ping-side's gain :math:`u` held for the round (`Problem.ratio_gain`, `ratio_gains`). The field
 and the ratio match are two ways of matching the passes; a problem takes one of them.
+
+With `Problem.shared_gain` the ping factor uses that same held gain: each ping-side has one
+:math:`u`, the mode over all its scored bins (`ratio_gains`), and the ping factor scores its own bins
+at it, :math:`\tau \sum_b \log p(y_b \mid S, u) + \log p(u)`, instead of integrating a second
+:math:`u` fitted to the bins the match leaves it (often a handful), which can take up the brightness
+the depths should explain.
 """
 from dataclasses import dataclass
 from functools import cache, cached_property, lru_cache
@@ -49,6 +55,7 @@ from bbf.match.ratio import padded as pad_assignment
 from bbf.match.reflectivity import Reflectivity
 from bbf.ping.factor import (
     WARM_ITERS,
+    _objective,
     bin_ranges,
     laplace_ping_side,
     log_gain,
@@ -92,6 +99,7 @@ class Problem:
     shadow_gain: bool = False  # score dark blocks against the gain the labels were taken with (`lit_probability`)
     ratio: RatioAssignment | None = None  # ratio match (bbf.match.ratio); its bins leave the ping factor
     ratio_gain: list[np.ndarray] | None = None  # per pass (n, 2): the ratio match's log-kappas, held fixed (`ratio_gains`)
+    shared_gain: bool = False  # the ping factor scores its bins at the held ratio_gain too, instead of integrating its own u
 
     def __post_init__(self):
         if self.ratio is not None and self.refl is not None:
@@ -333,8 +341,13 @@ def data_term(problem: Problem, warm: bool = False) -> DataTerm:
                                            grid=pb.mode_grid)[0]
         return predicted(S, u_r, th, side, dr, off)[0]
 
+    shared = pb.shared_gain and held_gains
+
     def side_terms(th, side, y, S, use, lab, val, u0, off, use_all, gain):
-        if warm:
+        if shared:  # one gain per ping-side for both factors, its mode over all the side's bins, held for the round
+            F_u, _, _ = _objective(th, side, dr, y, S, use, off, pb.temper)
+            ping, u_hat = F_u(gain), gain
+        elif warm:
             ping, u_hat = laplace_ping_side(th, side, dr, y, S, use, u0=u0, iters=WARM_ITERS, offset=off,
                                             temper=pb.temper, grid=pb.mode_grid)
         else:

@@ -60,7 +60,7 @@ def calibrate(y, S, use, theta: Theta, dr: float, min_log_kappa_std: float = 0.5
         if fit_shape:
             L, eps_x = jnp.exp(x[-3]), jax.nn.sigmoid(x[-2:])
         else:
-            L, eps_x = theta.L, jnp.asarray(eps)
+            L, eps_x = theta.L_ping, jnp.asarray(eps)
         I_bar = gj * (jnp.exp(u)[..., None] * Sj + bg)
         extra = jnp.exp(log_eta)[:, None] + jnp.exp(log_zeta)[:, None] * jnp.exp(-rj / jnp.exp(log_ell)[:, None])
         I_sp = I_bar + gj * extra

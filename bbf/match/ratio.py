@@ -80,6 +80,7 @@ class RatioMatch:
     model_sd: float = 0.0
     cells: str = "square"
     per_step: bool = False  # reassign cells and visits after every accepted Gauss--Newton step, not once a round
+    min_bins: int = 1  # bins a visit needs; smaller visits stay in the ping factor (a single bin on a predicted edge is a lever)
 
     def __post_init__(self):
         if self.cells not in ("square", "ring"):
@@ -157,9 +158,10 @@ def assign(footprints: list[np.ndarray], times: list[np.ndarray], ys: list[np.nd
     new[1:] = (c[1:] != c[:-1]) | (p[1:] != p[:-1]) | (t[1:] - t[:-1] > rm.gap)
     visit = np.cumsum(new) - 1  # visit index of each record, in sorted order
     visit_cell = c[new]
-    n_vis = np.bincount(visit_cell)
+    big = np.bincount(visit) >= rm.min_bins  # visits with too few bins are left out (their bins go to the ping factor)
+    n_vis = np.bincount(visit_cell[big], minlength=len(keys))
     keep_cell = n_vis >= rm.min_visits
-    keep_visit = keep_cell[visit_cell]
+    keep_visit = big & keep_cell[visit_cell]
     vid = np.full(len(visit_cell), -1)
     vid[keep_visit] = np.arange(keep_visit.sum())
     cid = np.full(len(keep_cell), -1)

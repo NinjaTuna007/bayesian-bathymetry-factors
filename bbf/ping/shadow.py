@@ -214,15 +214,17 @@ def log_shadow_side(theta: Theta, side: int, labels, S, log_kappa, valid=None, d
     return jnp.sum(jnp.where(dark, jnp.log1p(-p), 0.0))
 
 
-def onset_valid(r0, n_blocks: int, block_dr: float, onset: float = 1.5) -> np.ndarray:
-    """Blocks (n, 2, n_blocks) to use: all but those within `onset` m before each ping-side's first echo r0 (n, 2).
+def onset_valid(r0, n_blocks: int, block_dr: float, onset: float = 1.5, after: float = 0.0) -> np.ndarray:
+    """Blocks (n, 2, n_blocks) to use: all but those within `onset` m before each ping-side's first echo r0 (n, 2)
+    and, with `after`, within `after` m past it (the steep rise of the echo, whose prediction swings by orders of
+    magnitude when the predicted onset shifts by a bin; the first-return factor carries that range).
 
     The echo starts gradually (beam width, off-plane seabed, near-bottom scatter), so labels
     there say little about where the seabed is; NaN r0 leaves every block valid.
     """
     rb = (np.arange(n_blocks) + 0.5) * block_dr
     r0 = np.asarray(r0, dtype=float)[..., None]
-    return ~((rb >= r0 - onset) & (rb < r0))
+    return ~((rb >= r0 - onset) & (rb < r0 + after))
 
 
 def water_column_lit_rate(labels: list, r0: list, block_dr: float, onset: float = 1.5, smooth: float = 1.0,

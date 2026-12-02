@@ -116,7 +116,7 @@ def echo(theta: Theta, pose, side: int, P, n):
     log_B = -4 * math.log(2) * (beta - theta.beta0[side]) ** 2 / theta.omega[side] ** 2
     if theta.beam_knots is not None:
         log_B = log_B + jnp.interp(beta, jnp.asarray(theta.beam_knots), jnp.asarray(theta.beam_log)[side])
-    return jnp.exp(log_B) * cos_phi**2 * jnp.exp(-4 * theta.alpha * r) / r**3, r
+    return jnp.exp(log_B) * (cos_phi**2 + theta.roughness**2) * jnp.exp(-4 * theta.alpha * r) / r**3, r
 
 
 def knife_edge(nu):

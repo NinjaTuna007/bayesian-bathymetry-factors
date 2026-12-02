@@ -106,7 +106,7 @@ def _objective(theta: Theta, side: int, dr: float, y, S, use, offset=0.0, temper
 
     def F(u):
         I_bar, I_sp = predicted(S, u, theta, side, dr, offset)
-        lp = jnp.where(ok, log_mixture(y_safe, I_bar, I_sp, theta.L, st.eps), 0.0)
+        lp = jnp.where(ok, log_mixture(y_safe, I_bar, I_sp, theta.L_ping, st.eps), 0.0)
         z = (u - st.log_kappa_mean - offset) / st.log_kappa_std
         return temper * lp.sum() - 0.5 * z**2 - math.log(st.log_kappa_std) - 0.5 * math.log(2 * math.pi)
 

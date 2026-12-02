@@ -12,7 +12,10 @@ FIT.npz a run on it (its fitted sonar parameters are used for every prediction).
 - fit, true :math:`u`: the fit's depths, no reflectivity field, the true :math:`u`;
 - fit, refitted :math:`u`: the fit's depths, no field, each ping side's :math:`u` refitted by least squares
   on its bins (what a plug-in reflectivity can absorb);
-- start, refitted :math:`u`: the same for the fit's start.
+- start, refitted :math:`u`: the same for the fit's start;
+- truth with the twin's spikes: the truth's prediction plus the expected spike energy the twin draws per fine
+  bin, :math:`\epsilon\, g\, (\eta + \zeta e^{-r/\lambda})` at the twin's full-resolution spike parameters,
+  with the twin's background: the expected mean of the twin's data.
 
 Top: waterfalls of :math:`\log_{10}` intensity (pings down, slant range across, port mirrored left). Middle: the
 log ratio observed over predicted. Bottom: the mean :math:`\log` intensity per range bin over the stretch, by side.
@@ -28,13 +31,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 from infer import load_passes  # noqa: E402
+from prototype_theta import EPS, L_SHAPE  # noqa: E402
 from theta_io import theta_from  # noqa: E402
+import tvg_theta as TVG  # noqa: E402
 
 from bbf.inference.multiscale import coarsen_pass, coarsen_theta  # noqa: E402
 from bbf.inference.objective import Problem, render  # noqa: E402
 from bbf.io import load_depths  # noqa: E402
 from bbf.match import Reflectivity  # noqa: E402
-from bbf.ping import u_grid  # noqa: E402
+from bbf.ping import Theta, u_grid  # noqa: E402
 from bbf.ping.factor import background, bin_ranges, log_gain  # noqa: E402
 
 jax.config.update("jax_enable_x64", True)
@@ -93,7 +98,21 @@ def main():
     S_t = render(pb, dt, None, ext["xi"])[0]
     S_f = render(pb, df, None, None)[0]
     S_0 = render(pb, d0, None, None)[0]
-    cases = [("truth (true u)", mean(S_t, lk)), ("fit, true u", mean(S_f, lk)),
+    full = Theta(noise=TVG.NOISE, L=L_SHAPE, eps=EPS, eta=10 * TVG.NOISE, zeta=100 * TVG.NOISE, ell=2.0,
+                 log_kappa_mean=np.asarray(ext["theta_log_kappa_mean"]), log_kappa_std=0.2, gain_db=TVG.GAIN_DB,
+                 noise_slope=TVG.NOISE_SLOPE, noise_power=TVG.NOISE_POWER)  # as make_twin.py draws the twin
+
+    def twin_mean(S, u):  # the twin's expected mean per bin: its background and spike energy, at full resolution
+        out = np.zeros_like(S)
+        for c in (0, 1):
+            st = full.at(c)
+            g = np.exp(np.asarray(log_gain(r, st.gain_db)))
+            bg = np.asarray(background(full, c, r[None, :], off[:, None]))
+            spike = float(np.asarray(st.eps)) * g * (st.eta + st.zeta * np.exp(-r / st.ell))
+            out[:, c] = g[None] * (np.exp(u[:, c])[:, None] * S[:, c] + bg) + spike[None]
+        return out
+
+    cases = [("truth (true u)", mean(S_t, lk)), ("truth, twin's spikes", twin_mean(S_t, lk)), ("fit, true u", mean(S_f, lk)),
              ("fit, refitted u", mean(S_f, refit_u(S_f))), ("start, refitted u", mean(S_0, refit_u(S_0)))]
     u_f, u_0 = refit_u(S_f), refit_u(S_0)
     print(f"refitted u minus true u, fit: mean {np.mean(u_f - lk, 0).round(2)}, sd {np.std(u_f - lk, 0).round(2)}; "
@@ -105,7 +124,7 @@ def main():
     obs = cp.y
     lo, hi = np.percentile(np.log10(np.maximum(obs[obs > 0], 1e-30)), [2, 99])
     ext_ = [-r[-1], r[-1], cp.n_pings, 0]
-    fig, axs = plt.subplots(3, 5, figsize=(26, 14), constrained_layout=True)
+    fig, axs = plt.subplots(3, 1 + len(cases), figsize=(5.2 * (1 + len(cases)), 14), constrained_layout=True)
     axs[0, 0].imshow(np.log10(np.maximum(img(obs), 1e-30)), aspect="auto", extent=ext_, vmin=lo, vmax=hi, cmap="gray")
     axs[0, 0].set_title("observed (twin)")
     for j, (name, I) in enumerate(cases, start=1):
@@ -130,7 +149,8 @@ def main():
         ax.set_title(f"{('port', 'starboard')[c]}: mean log(observed / predicted)")
         ax.set_xlabel("slant range (m)")
         ax.legend(fontsize=8)
-    axs[2, 4].axis("off")
+    for ax in axs[2, 4:]:
+        ax.axis("off")
     for ax in axs[:2].ravel():
         ax.set_xlabel("slant range (m), port left")
     fig.suptitle(f"{args.fit.stem}: pass {args.pas}, pings {a}-{b}, means of {args.level} bins")

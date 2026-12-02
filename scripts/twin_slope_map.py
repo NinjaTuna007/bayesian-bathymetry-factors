@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 r"""Depth and slope maps of a twin run: truth, start and fit, with the tracks drawn over each.
 
-Usage: python scripts/twin_slope_map.py TRUTH.npz PASSES.npz RUN.npz [--seen SEEN.npz] [--out figs/<stem>_slopes.png]
+Usage: python scripts/twin_slope_map.py TRUTH.npz PASSES.npz RUN.npz [RUN.npz ...] [--seen SEEN.npz] [--out figs/<stem>_slopes.png]
 
 Top row: depth below :math:`z_\mathrm{ref}` of the truth (the state the twin was drawn from, e.g.
-`runs/shore_day0707.npz`), the run's start (`<stem>_start.npz`) and the fit, on one color scale. Bottom row: the
+`runs/shore_day0707.npz`), the first run's start (`<stem>_start.npz`) and the fit of every run, on one color scale. Bottom row: the
 slope of every mesh face, the angle :math:`\arctan\lVert\nabla d(\triangle)\rVert` of its normal from the vertical,
 on one color scale. Every vertex within sonar reach of a track is drawn; ground no scored bin reaches (from
 `--seen`, else `<stem>_seen.npz`, else none) is faded. Prints the median face slope of truth, start and fit on
@@ -39,13 +39,15 @@ def main():
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     ap.add_argument("truth", type=Path)
     ap.add_argument("passes", type=Path)
-    ap.add_argument("run", type=Path)
+    ap.add_argument("runs", type=Path, nargs="+")
     ap.add_argument("--seen", type=Path)
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
+    args.run = args.runs[0]
     mesh, d, _ = load_depths(args.run)
     _, d0, _ = load_depths(args.run.with_name(f"{args.run.stem}_start.npz"))
+    fits = [(r.stem.replace("_day0707", ""), load_depths(r)[1]) for r in args.runs]
     _, dt, _ = load_depths(args.truth)
     tr = tracks_of(args.passes)
     v = mesh.vertices + np.asarray(mesh.origin)
@@ -64,15 +66,16 @@ def main():
         return t
 
     slope = {k: np.degrees(np.arctan(np.linalg.norm(np.asarray(M.face_gradient(mesh, z)), axis=1)))
-             for k, z in (("truth", dt), ("start", d0), ("fit", d))}
+             for k, z in [("truth", dt), ("start", d0)] + fits}
     for k, s in slope.items():
         print(f"{k:5s}: median face slope on seen ground {np.median(s[in_reach & f_seen]):5.1f} deg, "
               f"90 % {np.percentile(s[in_reach & f_seen], 90):5.1f} deg")
 
     lim = np.percentile(dt[near & seen], [1, 99])
     smax = np.percentile(slope["truth"][in_reach & f_seen], 99)
-    fig, axs = plt.subplots(2, 3, figsize=(18, 10), sharex=True, sharey=True, constrained_layout=True)
-    for j, (k, z) in enumerate((("truth", dt), ("start", d0), ("fit", d))):
+    cols = [("truth", dt), ("start", d0)] + fits
+    fig, axs = plt.subplots(2, len(cols), figsize=(6 * len(cols), 10), sharex=True, sharey=True, constrained_layout=True)
+    for j, (k, z) in enumerate(cols):
         kw = dict(vmin=lim[0], vmax=lim[1], shading="gouraud", rasterized=True)
         axs[0, j].tripcolor(tris(in_reach), z, cmap=faded("viridis_r"), **kw)
         im = axs[0, j].tripcolor(tris(in_reach & f_seen), z, cmap="viridis_r", **kw)
@@ -87,7 +90,7 @@ def main():
         for p in tr:
             ax.plot(p[:, 0] - o[0], p[:, 1] - o[1], color="w", lw=0.4)
         ax.set_aspect("equal")
-    fig.suptitle(f"{args.run.stem} against {args.truth.stem} (unseen ground faded)")
+    fig.suptitle(f"{', '.join(r.stem for r in args.runs)} against {args.truth.stem} (unseen ground faded)")
     out = args.out or Path("figs") / f"{args.run.stem}_slopes.png"
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=110)

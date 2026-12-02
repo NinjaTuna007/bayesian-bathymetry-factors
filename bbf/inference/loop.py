@@ -33,10 +33,12 @@ from collections.abc import Sequence
 
 import jax.numpy as jnp
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 from bbf import mesh as M
 from bbf.inference.calibrate import calibrate
-from bbf.inference.gauss_newton import gauss_newton
+from bbf.inference.gauss_newton import coarse_basis, gauss_newton
 from bbf.inference.init import far_edge as find_far_edge
 from bbf.inference.init import first_echo
 from bbf.inference.jacobian import ping_side_jacobians
@@ -185,8 +187,10 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
           min_range: float = 0.0, fit_shape: bool = False, psi_held=None, mode_grid: int = 0,
           shadow_stop: bool = True, temper: float | Sequence[float] = 1.0, field_steps: int | None = None,
           kappa_std: float | None = None, far_edge: bool = False, far_extent: float = 10.0,
-          ratio: RatioMatch | None = None, coarse=None, slope_seen: bool = False,
-          ratio_kappa=None, freeze: bool = False, plug_depths=None, log=print) -> dict:
+          ratio: RatioMatch | None = None, coarse=None, slope_seen: bool = False, slope_coarse: float | None = None,
+          shared_gain: bool = False,
+          ratio_kappa=None, freeze: bool = False, plug_depths=None, onset_after: float = 0.0,
+          onset_predicted: float | None = None, log=print) -> dict:
     r"""Run the outer loop from (d0, beta0); returns depths, trend, reflectivity, theta and history.
 
     refl: the prior of the log-reflectivity field :math:`\xi`; with it, :math:`\xi` is an unknown of
@@ -253,6 +257,13 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
     taken each round at the current depths; `bbf.prior.Prior.slope_faces`). Elsewhere it is the
     only local information and holds unseen seabed at the level of the nearest data to centimetres.
 
+    shared_gain: the ping factor scores its bins at the ratio match's held gains (`Problem.shared_gain`):
+    one gain per ping-side for both factors, refitted on all its bins with the match's.
+
+    slope_coarse: grid spacing (m) of a coarse surface fitted (least squares, bilinear on that grid) to the
+    depths at each round's start; the heavy-tailed slope factor then measures gradients from it
+    (`bbf.prior.Prior.slope_mean`), so it penalizes the roughness below that spacing and not the coarse relief.
+
     coarse: grid spacing (m) of the coarse depth step that alternates with the damped one
     (`bbf.inference.gauss_newton.gauss_newton`); None: damped steps only.
 
@@ -292,12 +303,14 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
     history = []
     problem = None
     sub = [np.arange(0, len(p), calib_every) for p in poses]  # the pings theta is fitted on
+    state = {}
 
     def set_up(theta):
         """Labels and first echoes from the data at theta's gain, background and shape: (theta with the measured floor and the water column's lit rate, the problem)."""
         # the echo's onset zone is left out, and the water column before it gives the floor and the
         # lit rate of blocks without a seabed echo, by range
         r0 = [first_echo(p, theta) for p in passes]
+        state["r0"] = r0
         if label_floor:
             theta = dataclasses.replace(theta, floor=measured_floor(ys, r0, theta, dr, onset))
         labels = [labels_of(p, theta) for p in passes]
@@ -310,7 +323,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
             fr_side = [np.mean(np.concatenate([np.isfinite(f[:, c]) for f in far])) for c in (0, 1)]
             log(f"far edge on port {fr_side[0]:.0%}, starboard {fr_side[1]:.0%} of pings; "
                 f"{n_was - sum(int(lab.sum()) for lab in labels)} lit blocks beyond it labelled dark")
-        valid = [onset_valid(r, lab.shape[-1], block_dr, onset) & beyond(lab.shape[-1], block_dr, min_range)
+        valid = [onset_valid(r, lab.shape[-1], block_dr, onset, after=onset_after) & beyond(lab.shape[-1], block_dr, min_range)
                  for r, lab in zip(r0, labels)]
         rb = (np.arange(labels[0].shape[-1]) + 0.5) * block_dr
         lit = [np.mean(np.concatenate([lab[:, c][rb[None] > np.asarray(r)[:, c:c + 1]] for lab, r in zip(labels, r0)]))
@@ -326,7 +339,26 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
                 f"{sum(int((h & ~lab).sum()) for h, lab in zip(hz.use, labels))} of them dark")
         return theta, Problem(mesh=mesh, prior=prior, theta=theta, poses=poses, y=ys, labels=labels, u=u, dr=dr,
                               chunk=chunk, valid=valid, refl=refl, kappa_offset=offsets, first_return=first_return,
-                              horizon=hz, mode_grid=mode_grid, shadow_stop=shadow_stop, temper=temper_at(0))
+                              horizon=hz, mode_grid=mode_grid, shadow_stop=shadow_stop, temper=temper_at(0),
+                              shared_gain=shared_gain)
+
+    def mask_predicted(base, S):
+        """base with the blocks between the measured first echo and the predicted one (plus `onset_predicted` m)
+        left out: there the data have an echo the render at these depths does not (held for the round)."""
+        if onset_predicted is None:
+            return base
+        rb = (np.arange(base.labels[0].shape[-1]) + 0.5) * block_dr
+        valid, n_out = [], 0
+        for v, Sp, r in zip(base.valid, S, state["r0"]):
+            on = np.asarray(Sp) > 0
+            r_pred = np.where(on.any(-1), np.argmax(on, -1) * dr, np.inf)  # (n, 2) nearest predicted echo
+            hi = np.maximum(np.asarray(r), np.where(np.isfinite(r_pred), r_pred, -np.inf)) + onset_predicted
+            out = (rb >= np.asarray(r)[..., None] - onset) & (rb < hi[..., None])
+            n_out += int((v & out).sum())
+            valid.append(v & ~out)
+        log(f"predicted onset: {n_out} more blocks left out (to {onset_predicted} m past the later of the measured "
+            f"and predicted first echo)")
+        return dataclasses.replace(base, valid=valid)
 
     def refit(theta, base, S, shape=False):
         """theta fitted at the render S on the subset of pings (`calibrate`); with shape, its gamma shape and spike rates too."""
@@ -367,6 +399,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
         if d_plug is not d:
             log(f"round {rnd}: plug-ins set at the given depths, not the current ones")
         S = render(base, d_plug, xi=xi)
+        base = mask_predicted(base, S)
         theta, fit = refit(theta, base, S)
         if rnd == 0 and refl is not None and xi0 is None:
             fixed = dataclasses.replace(base, theta=theta)
@@ -378,6 +411,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
             theta, _ = refit(theta, base, S, shape=True)
             log(f"round {rnd}: shape L {theta.L:.2f}, spike rates {np.asarray(theta.eps).round(3)}")
             theta, base = set_up(theta)  # the labels' threshold follows the shape
+            base = mask_predicted(base, S)
             theta, fit = refit(theta, base, S)
         log(f"round {rnd}: theta fit (converged {fit['converged']}): eta {np.asarray(theta.eta)}, "
             f"zeta {np.asarray(theta.zeta)}, ell {np.asarray(theta.ell)}, "
@@ -392,6 +426,13 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
             faces = scored_faces(problem, d_plug, batch=max(chunk, 32))
             problem = dataclasses.replace(problem, prior=dataclasses.replace(prior, slope_faces=faces))
             log(f"round {rnd}: slope factor on {faces.mean():.0%} of the faces (those under a scored bin)")
+        if slope_coarse and prior.slope is not None and prior.slope_nu is not None:
+            Pc = coarse_basis(mesh, float(slope_coarse))
+            uc = np.asarray(d, float) - prior.X @ np.asarray(beta, float)
+            c = spla.spsolve(sp.csc_matrix(Pc.T @ Pc + 1e-6 * sp.identity(Pc.shape[1])), Pc.T @ uc)
+            m = np.asarray(Pc @ c)
+            problem = dataclasses.replace(problem, prior=dataclasses.replace(problem.prior, slope_mean=m))
+            log(f"round {rnd}: slope factor about a {slope_coarse:g} m surface fitted to the depths (rms of the rest {np.sqrt(np.mean((uc - m) ** 2)):.2f} m)")
         # 2. Jacobians, 3. Gauss-Newton
         tj = time.time()
         if rnd == 0 and trend_search is not None:

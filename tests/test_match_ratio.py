@@ -179,6 +179,30 @@ def test_held_gains_give_a_consistent_gradient_and_curvature(problem):
     assert abs(sp.csr_matrix(H - H.T)).max() < 1e-9 * abs(H).max()
 
 
+def test_shared_gain_scores_the_ping_bins_at_the_held_gain(problem):
+    """With `shared_gain` the ping factor's gain is the held one, and gradient and curvature stay consistent."""
+    from bbf.inference import ggn
+    from bbf.inference.loop import jacobians
+    pb, d0, beta = problem
+    held = dataclasses.replace(pb, ratio_gain=O.ratio_gains(pb, O.render(pb, d0)))
+    shared = dataclasses.replace(held, shared_gain=True)
+    _, (gd, _), det = O.value_and_grad(shared, d0, beta)
+    for p, g in enumerate(shared.ratio_gain):
+        np.testing.assert_allclose(det["u"][p], g)  # the ping factor's gain is the shared one
+    assert O.value(shared, d0, beta) != pytest.approx(O.value(held, d0, beta), rel=1e-12)
+    rng = np.random.default_rng(5)
+    for _ in range(2):
+        e = rng.standard_normal(pb.mesh.n_vertices) * (np.abs(pb.mesh.vertices[:, 0]) < 20)
+        h = 1e-5
+        fd = (O.value(shared, d0 + h * e, beta) - O.value(shared, d0 - h * e, beta)) / (2 * h)
+        assert gd @ e == pytest.approx(fd, rel=1e-4)
+    H = ggn.assemble(shared, jacobians(shared, d0), det["S"], det["u"], u_ratio=det["u_ratio"])
+    lay = ggn.layout(shared)
+    n = shared.mesh.n_vertices
+    assert abs(sp.csr_matrix(H - H.T)).max() < 1e-9 * abs(H).max()
+    assert abs(sp.csr_matrix(H)[:n, lay["u"]:lay["u"] + 2 * sum(len(q) for q in shared.poses)]).sum() == 0  # no d-u terms
+
+
 def _two_visits(mismatch, spread, L=13.0, nb=20, model_sd=0.0, hold=True):
     """One cell, two visits of nb bins predicted equal in total; the second measured brighter by exp(mismatch)."""
     from bbf.match.ratio import visit_shapes

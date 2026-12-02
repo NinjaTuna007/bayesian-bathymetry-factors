@@ -93,10 +93,10 @@ def ping_weights(problem: Problem, S, u_hat, uses):
             st = th.at(side)
             Ib, Isp = (np.asarray(x) for x in predicted(Sp[:, side], up[:, side, None], th, side, dr, off))
             ys = np.where(y[:, side] > 0, y[:, side], 1.0)
-            lm = math.log1p(-st.eps) + np.asarray(log_gamma(ys, th.L, Ib))
+            lm = math.log1p(-st.eps) + np.asarray(log_gamma(ys, th.L_ping, Ib))
             ls = math.log(st.eps) + np.asarray(log_gamma(ys, 1.0, Isp))
             resp = np.exp(lm - np.logaddexp(lm, ls))  # the main component's responsibility
-            W[:, side] = np.where(use[:, side] & (y[:, side] > 0), problem.temper * th.L * resp, 0.0)
+            W[:, side] = np.where(use[:, side] & (y[:, side] > 0), problem.temper * th.L_ping * resp, 0.0)
             ek = np.exp(up[:, side])[:, None]
             den = ek * Sp[:, side] + np.asarray(background(th, side, r, off))
             a[:, side] = ek / den
@@ -208,7 +208,9 @@ def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, Jb=
         u0 = lay["u_pass"][p]
         # ping bins: field-field, field-u, u-u
         add(Jp.T @ sp.diags(w * a_**2) @ Jp)
-        cross = sp.coo_matrix(Jp.T @ sp.csr_matrix((w * a_ * c_, (row, ps)), shape=(len(w), n_ps)))
+        # with the gain shared and held (`Problem.shared_gain`) the ping bins have no u path: no cross terms
+        held_u = 0.0 if (problem.shared_gain and problem.ratio_gain is not None) else 1.0
+        cross = sp.coo_matrix(Jp.T @ sp.csr_matrix((held_u * w * a_ * c_, (row, ps)), shape=(len(w), n_ps)))
         add(sp.coo_matrix((cross.data, (cross.row, cross.col + u0)), shape=(size, size)))
         add(sp.coo_matrix((cross.data, (cross.col + u0, cross.row)), shape=(size, size)))
         h_uu = np.bincount(ps, w * c_**2, n_ps) + np.tile(1.0 / std**2, n_ps // 2)

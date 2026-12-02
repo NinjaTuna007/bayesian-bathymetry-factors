@@ -161,6 +161,11 @@ class Prior:
     logarithmically with the distance from the data (0.14 m tens of metres away at :math:`s = 0.2`),
     and neither the Gauss--Newton curvature nor the Laplace covariance sees the heavy tails. Off
     there, the Matérn part alone governs: :math:`\sigma` within a few :math:`\rho`.
+
+    slope_mean (n,), if given with the heavy-tailed factor, is the surface the slope factor measures from:
+    each face's gradient is that of :math:`u - m` instead of :math:`u`. With :math:`m` a coarse fit of the
+    current depths (`bbf.inference.loop.infer`, slope_coarse) the factor penalizes the roughness below
+    the coarse spacing and leaves the coarse relief, a bank's face among it, to the Matérn part.
     """
     mesh: Mesh
     rho: float
@@ -173,6 +178,7 @@ class Prior:
     slope_at: np.ndarray | None = field(default=None, compare=False, repr=False)
     design: np.ndarray | None = field(default=None, compare=False, repr=False)
     slope_faces: np.ndarray | None = field(default=None, compare=False, repr=False)
+    slope_mean: np.ndarray | None = field(default=None, compare=False, repr=False)
 
     @property
     def n_beta(self) -> int:
@@ -228,7 +234,11 @@ class Prior:
         r"""This prior with the heavy-tailed slope factor's curvature taken at (d, :math:`\beta`); itself otherwise."""
         if self.slope is None or self.slope_nu is None:
             return self
-        return dataclasses.replace(self, slope_at=np.asarray(d, float) - self.X @ np.asarray(beta, float))
+        return dataclasses.replace(self, slope_at=self._slope_u(np.asarray(d, float) - self.X @ np.asarray(beta, float)))
+
+    def _slope_u(self, u):
+        """What the slope factor's gradients are taken of: u less `slope_mean`."""
+        return u if self.slope_mean is None else u - self.slope_mean
 
     @cached_property
     def X(self) -> np.ndarray:
@@ -246,7 +256,7 @@ class Prior:
         r""":math:`\log p(\beta) + \log p(d \mid \beta)`, up to a constant independent of :math:`d` and :math:`\beta`."""
         u, b = d - self.X @ beta, beta - self.mu_beta
         if self.slope is not None and self.slope_nu is not None:
-            gx, gy = self._face_gradient(u)
+            gx, gy = self._face_gradient(self._slope_u(u))
             nu = self.slope_nu
             lt = -0.5 * (nu + 2) * np.sum(self._face_mask() * np.log1p((gx**2 + gy**2) / ((nu + 2) * self.slope**2)))
             return float(lt) - 0.5 * float(u @ (self.Lambda_matern @ u) + b @ self.P_beta @ b)
@@ -256,7 +266,7 @@ class Prior:
         r"""Gradient of :meth:`log_density` with respect to :math:`(d, \beta)`."""
         u = d - self.X @ beta
         if self.slope is not None and self.slope_nu is not None:
-            gx, gy = self._face_gradient(u)
+            gx, gy = self._face_gradient(self._slope_u(u))
             w = self._slope_weights(gx, gy)
             Gx, Gy = self._grad_rows
             Lu = self.Lambda_matern @ u + Gx.T @ (w * gx) + Gy.T @ (w * gy)

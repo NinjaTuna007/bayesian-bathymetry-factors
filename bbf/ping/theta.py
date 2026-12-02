@@ -73,6 +73,10 @@ class Theta:
 
     `z_water` is the world height of the water surface: seabed above it returns no echo.
 
+    `roughness` :math:`s` replaces the facet law :math:`\cos^2\varphi` by :math:`\cos^2\varphi + s^2`: roughness
+    below the mesh scale keeps a facet's backscatter finite at grazing incidence, and bounds
+    :math:`|\partial \log a / \partial d|` near the clip. Off (0) by default.
+
     :math:`\Delta_c` is zero by default. With `beam_knots` (K,), beam angles in radians in increasing
     order, and `beam_log` (2, K), it is piecewise linear through those values per side and constant
     beyond the end knots: a free response across the swath on top of the Gaussian, e.g. measured
@@ -108,6 +112,15 @@ class Theta:
     noise_power: float = 0.0
     beam_knots: npt.ArrayLike | None = None
     beam_log: npt.ArrayLike | None = None
+    roughness: float = 0.0  # s: facet law cos^2(phi) + s^2, backscatter that grazing facets keep (0: pure Lambert)
+    model_sd: float = 0.0  # s: log-normal model error on each bin's prediction in the ping factor (0: none)
+
+    @property
+    def L_ping(self) -> float:
+        r"""Shape of the ping factor's main component, :math:`L / (1 + L s^2)` for a model error of standard
+        deviation :math:`s` = `model_sd` on the log of each bin's prediction (as `bbf.match.ratio.visit_shapes`).
+        The labels keep :math:`L`: the model error is on the seabed's prediction, not on the speckle."""
+        return self.L / (1.0 + self.L * self.model_sd**2)
 
     def __post_init__(self):
         for name in ("noise", "eps", "eta", "zeta", "ell", "log_kappa_mean", "log_kappa_std", "beta0", "omega"):
@@ -153,11 +166,12 @@ def with_psi(theta: Theta, psi) -> Theta:
 
 
 def render_key(theta: Theta) -> tuple:
-    r"""The fields of theta the rendering of :math:`S` depends on besides :math:`\psi`, as a hashable key (the last entry is the beam's :math:`\Delta_c`, or None)."""
+    r"""The fields of theta the rendering of :math:`S` depends on besides :math:`\psi`, as a hashable key (the roughness, then the beam's :math:`\Delta_c` or None, last)."""
     beam = None
     if theta.beam_knots is not None:
         beam = (tuple(np.asarray(theta.beam_knots).tolist()), tuple(map(tuple, np.asarray(theta.beam_log).tolist())))
-    return (float(theta.alpha), float(theta.wavelength), float(theta.shadow_margin), float(theta.z_water), beam)
+    return (float(theta.alpha), float(theta.wavelength), float(theta.shadow_margin), float(theta.z_water),
+            float(theta.roughness), beam)
 
 
 def render_theta(key: tuple, psi) -> Theta:
@@ -165,9 +179,9 @@ def render_theta(key: tuple, psi) -> Theta:
 
     Its noise-model fields are placeholders: only :math:`S` may be computed from it.
     """
-    alpha, wavelength, margin, z_water, beam = key
+    alpha, wavelength, margin, z_water, roughness, beam = key
     knots, values = (None, None) if beam is None else beam
     th = Theta(noise=1.0, L=1.0, eps=0.5, eta=1.0, zeta=1.0, ell=1.0, log_kappa_mean=0.0, log_kappa_std=1.0,
                alpha=alpha, wavelength=wavelength, shadow_margin=margin, z_water=z_water, beam_knots=knots,
-               beam_log=values)
+               beam_log=values, roughness=roughness)
     return with_psi(th, psi)

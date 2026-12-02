@@ -23,7 +23,9 @@ class Pass:
     poses: (n, 6) world poses :math:`(x, y, z, \phi_r, \phi_p, \psi)`; y: (n, 2, B)
     intensities (amplitude squared), sides port and starboard; dr: bin spacing
     :math:`\Delta r` (m); t: (n,) ping times (s); power: (n,) transmit power (percent), None
-    when the cache lacks it.
+    when the source lacks it; stamp_ns: (n,) the sonar's header stamps, when known; stack: pings
+    averaged into each (1: raw); looks: the independent speckle looks of each averaged bin, in
+    units of one ping's (`bbf.io.stack_pings`).
     """
     name: str
     poses: np.ndarray
@@ -31,6 +33,9 @@ class Pass:
     dr: float
     t: np.ndarray
     power: np.ndarray | None = None
+    stamp_ns: np.ndarray | None = None
+    stack: int = 1  # pings averaged into each (`bbf.io.stack_pings`)
+    looks: float = 1.0  # independent speckle looks per bin, in units of one ping's
 
     def log_power(self) -> np.ndarray:
         r"""Known per-ping shift of :math:`\log\kappa`: :math:`\log(P_t / 100)`, zero without the power."""
@@ -47,7 +52,7 @@ class Pass:
         return self.y.shape[-1]
 
     def shifted(self, east: float, north: float) -> "Pass":
-        """The pass with every position moved by (east, north) metres: a horizontal offset of its navigation."""
+        """The pass with every position moved by (east, north) meters: a horizontal offset of its navigation."""
         poses = self.poses.copy()
         poses[:, 0] += east
         poses[:, 1] += north
