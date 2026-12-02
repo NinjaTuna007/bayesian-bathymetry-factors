@@ -73,6 +73,24 @@ def ping_weights(problem: Problem, S, u_hat, uses):
     return out
 
 
+def ratio_means_dI_dS(problem: Problem,
+                       S: list[np.ndarray],
+                       u_ratio: list[np.ndarray]) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    r"""Per pass (n, 2, B): the ratio match's predicted means :math:`\bar I_b` and their derivatives :math:`\partial \bar I_b / \partial S_b = g_c(r_b) e^u`, at the render S and gains u_ratio (n, 2) per pass."""
+    nbin = problem.n_bins
+    th, r = problem.theta, np.asarray(bin_ranges(nbin, problem.dr))
+    Ibar, dI = [], []
+    for p, (Sp, ur) in enumerate(zip(S, u_ratio, strict=True)):
+        off = _offset(problem, p)[:, None]
+        ib, di = np.zeros_like(Sp), np.zeros_like(Sp)
+        for side in (0, 1):
+            ib[:, side] = np.asarray(predicted(Sp[:, side], ur[:, side, None], th, side, problem.dr, off)[0])
+            di[:, side] = np.exp(np.asarray(log_gain(r, th.at(side).gain_db)) + ur[:, side, None])  # :math:`g_c(r_b) e^u`
+        Ibar.append(ib)
+        dI.append(di)
+    return Ibar, dI
+
+
 def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, fr=None, hz=None, prior=None,
              u_ratio=None) -> sp.csc_matrix:
     r"""The augmented GGN matrix :math:`H` (size from `layout`), symmetric positive semidefinite plus priors.
@@ -124,16 +142,7 @@ def assemble(problem: Problem, J: list[list[list[sp.csr_matrix]]], S, u_hat, fr=
         # ratio match: :math:`\tau D^\top (A^\top A - B^\top B) D` with D the bins' :math:`\partial \bar I`, through the Jacobians
         if u_ratio is None:
             raise ValueError("the problem has a ratio match: pass its gains u_ratio")
-        th, r = problem.theta, np.asarray(bin_ranges(nbin, problem.dr))
-        Ibar, dI = [], []
-        for p, (Sp, ur) in enumerate(zip(S, u_ratio, strict=True)):
-            off = _offset(problem, p)[:, None]
-            ib, di = np.zeros_like(Sp), np.zeros_like(Sp)
-            for side in (0, 1):
-                ib[:, side] = np.asarray(predicted(Sp[:, side], ur[:, side, None], th, side, problem.dr, off)[0])
-                di[:, side] = np.exp(np.asarray(log_gain(r, th.at(side).gain_db)) + ur[:, side, None])  # :math:`g_c(r_b) e^u`
-            Ibar.append(ib)
-            dI.append(di)
+        Ibar, dI = ratio_means_dI_dS(problem, S, u_ratio)
         A, Bm = fisher_rows(Ibar, problem.ratio)
         A, Bm = math.sqrt(problem.temper) * A, math.sqrt(problem.temper) * Bm
         dIv = np.concatenate([x.ravel() for x in dI])

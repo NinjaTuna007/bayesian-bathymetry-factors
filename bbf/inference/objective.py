@@ -24,6 +24,7 @@ ping-side's gain :math:`u` held for the round (`Problem.ratio_gain`, `ratio_gain
 The render takes a log-reflectivity field :math:`\xi` on the vertices (`render(..., xi=)`), which a twin's
 truth is rendered with (`scripts/make_twin.py`); the fit renders at :math:`\xi = 0`.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache, cached_property, lru_cache
 
@@ -144,6 +145,18 @@ def _vjp_jit(key: tuple):
     return jax.jit(chunk_vjp)
 
 
+@cache
+def _pose_jvp_jit(key: tuple) -> Callable[[jax.Array, jax.Array, jax.Array, jax.Array], jax.Array]:
+    def chunk_jvp(d: jax.Array, poses: jax.Array, psi: jax.Array, xi: jax.Array) -> jax.Array:
+        # each ping's S depends only on its own pose, so one tangent per component covers the chunk
+        cols = []
+        for k in range(poses.shape[-1]):
+            t = jnp.zeros_like(poses).at[:, k].set(1.0)
+            cols.append(jax.jvp(lambda x: _render_chunk(key, d, x, psi, xi), (poses,), (t,))[1])
+        return jnp.stack(cols, axis=-1)
+    return jax.jit(chunk_jvp)
+
+
 def _psi(problem: Problem):
     return jnp.asarray(psi_of(problem.theta), dtype=float)
 
@@ -185,6 +198,20 @@ def render_footprints(problem: Problem, d) -> tuple[list[np.ndarray], list[np.nd
         S_out.append(S)
         q_out.append(q)
     return S_out, q_out
+
+
+def pose_jacobians(problem: Problem, d) -> list[np.ndarray]:
+    r"""Per pass (n, 2, B, 6): :math:`\partial S / \partial x_t` of each ping's render in its own pose (x, y, z in m; roll, pitch, yaw in rad)."""
+    pb = problem
+    f = _pose_jvp_jit(_key(pb))
+    d, psi, xi = jnp.asarray(d), _psi(pb), _xi(pb, None)
+    out = []
+    for poses in pb.poses:
+        dS_dx = np.zeros((len(poses), 2, pb.n_bins, poses.shape[1]))
+        for idx, padded in _chunks(len(poses), pb.chunk):
+            dS_dx[idx] = np.asarray(f(d, jnp.asarray(poses[padded]), psi, xi))[: len(idx)]
+        out.append(dS_dx)
+    return out
 
 
 RATIO_CAPACITY = 1.25  # visits and cells the compiled data term holds, relative to the first assignment it sees
@@ -335,6 +362,13 @@ def ratio_gains(problem: Problem, S) -> list[np.ndarray]:
     return out
 
 
+def ratio_gains_used(problem: Problem, S: list[np.ndarray]) -> list[np.ndarray]:
+    """Per pass (n, 2): the gains the ratio match uses at the render S: the held ones (`Problem.ratio_gain`), else their modes (`ratio_gains`)."""
+    if problem.ratio_gain is not None:
+        return [np.asarray(g, dtype=float) for g in problem.ratio_gain]
+    return ratio_gains(problem, S)
+
+
 def ratio_means(problem: Problem, S, gains) -> list[np.ndarray]:
     r"""Per pass (n, 2, B): the predicted means :math:`\bar I_b` the ratio match sees, at the render S and gains (n, 2) per pass.
 
@@ -405,10 +439,7 @@ def value_and_grad(problem: Problem, d, beta, F=None, u0=None, S=None):
     lp_fr, g_fr, fr = _first_return(problem, d)
     lp_hz, g_hz, hz = _horizon(problem, d)
     value = float(val) + problem.prior.log_density(np.asarray(d), np.asarray(beta)) + lp_fr + lp_hz
-    u_ratio = None
-    if problem.ratio is not None:  # the ratio match's gains: the held ones, else their modes at this render
-        u_ratio = ([np.asarray(g, dtype=float) for g in problem.ratio_gain] if problem.ratio_gain is not None
-                   else ratio_gains(problem, S))
+    u_ratio = ratio_gains_used(problem, S) if problem.ratio is not None else None
     details = {"S": S, "u": [np.asarray(u) for u in u_hats], "u_ratio": u_ratio, "data": float(val), "grad_d_data": grad_d,
                "first_return": fr, "first_return_value": lp_fr, "horizon": hz, "horizon_value": lp_hz}
     return value, (grad_d + gd_prior + g_fr + g_hz, gb_prior), details
