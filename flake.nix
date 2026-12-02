@@ -39,31 +39,27 @@
           pythonImportsCheck = [ "sksparse.cholmod" ];
         };
         python = pkgs.python3.withPackages (ps: with ps; [
-          # core
+          # core (pyproject.toml dependencies)
           numpy
           scipy
-          pandas
-          matplotlib
-          tqdm
-          # pingdspinger rosbag2 (.mcap) decoding without ROS; schemas are embedded in the bags
-          rosbags
-          # geo / point clouds
-          pyproj
-          rasterio
-          xyzservices
-          laspy
-          # sss package: autodiff over the depths, GPU via the CUDA 13 PJRT plugin
+          # autodiff over the depths, GPU via the CUDA 13 PJRT plugin
           jax
           jaxlib
           jax-cuda13-plugin
-          optax
+          # sparse Cholesky for the Gauss-Newton steps and the Laplace samples
+          (scikit-sparse ps)
+          # pingdspinger rosbag2 (.mcap) decoding without ROS (schemas are embedded in the bags), and the map projection
+          rosbags
+          pyproj
+          # scripts: figures, bag metadata
+          matplotlib
+          pyyaml
           # notebooks
           ipykernel
           jupyterlab
-          # sparse Cholesky for the Gauss-Newton steps
-          (scikit-sparse ps)
-          # tests
+          # tests, in parallel with pytest -n
           pytest
+          pytest-xdist
         ]);
       in
       {
