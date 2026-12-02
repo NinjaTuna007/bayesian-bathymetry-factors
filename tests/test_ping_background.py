@@ -61,22 +61,6 @@ def test_labels_keep_their_false_alarm_rate_under_the_law():
     assert plain[0] < 0.2 * th.label_fa and plain[2] == pytest.approx(rate[2])
 
 
-def test_lit_probability_uses_the_background_of_each_block():
-    th = theta(noise_slope=NU, noise_power=GAMMA)
-    S = jnp.full(N_BINS, 3e-7)
-    with pytest.raises(ValueError):
-        Sh.lit_probability(S, 0.0, th, STARBOARD)
-    off = np.log(0.5)
-    p = np.asarray(Sh.lit_probability(S, 0.0, th, STARBOARD, DR, off))
-    # block by block it is the constant-background probability at that block's background
-    r = np.asarray(F.bin_ranges(N_BINS, DR)).reshape(-1, th.block)
-    for j in (3, 20, 45):
-        nj = float(np.mean(np.asarray(F.background(th, STARBOARD, r[j], off))))
-        flat = dataclasses.replace(th, noise=nj, noise_slope=0.0, noise_power=0.0)
-        assert p[j] == pytest.approx(float(Sh.lit_probability(S, 0.0, flat, STARBOARD)[j]), rel=1e-9)
-    assert np.all(np.diff(p[5:]) > 0)  # the background falls with range, so the same echo stands out more
-
-
 @pytest.fixture(scope="module")
 def problem():
     m = M.build(-45.0, 45.0, -6.0, 6.0, h=1.0, origin=(0.0, 0.0))
@@ -105,26 +89,26 @@ def problem():
     return pb, d_true + 0.3 * jnp.asarray(np.sin(v[:, 0] / 5)), np.array([0.0, 0.0, 20.0])
 
 
-def direct(pb, d):
-    """The data term factor by factor, with each ping's offset."""
+def direct(pb, d, uses):
+    """The ping factor ping-side by ping-side (mapped over the pings), with each ping's offset; the labels are not
+    scored without a horizon factor. uses: `pb.uses()`, taken outside any trace."""
     total = 0.0
-    uses = pb.uses()
     for p in range(2):
         S = P.unit_intensities(pb.mesh, d, pb.poses[p], pb.theta, pb.u, pb.n_bins, pb.dr)
-        for t in range(len(pb.poses[p])):
-            off = float(pb.kappa_offset[p][t])
-            for c in (0, 1):
-                y, s, use = jnp.asarray(pb.y[p][t, c]), S[t, c], jnp.asarray(uses[p][t, c])
-                val, u_hat = F.laplace_ping_side(pb.theta, c, pb.dr, y, s, use, offset=off)
-                total = total + val + Sh.log_shadow_side(pb.theta, c, pb.labels[p][t, c], s, u_hat, None, pb.dr, off)
+        off = jnp.asarray(pb.kappa_offset[p], dtype=float)
+        for c in (0, 1):
+            one = jax.vmap(lambda y, s, use, o, c=c: F.laplace_ping_side(pb.theta, c, pb.dr, y, s, use, offset=o)[0])
+            total = total + one(jnp.asarray(pb.y[p][:, c]), S[:, c], jnp.asarray(uses[p][:, c]), off).sum()
     return total
 
 
 def test_objective_carries_the_law_and_the_offsets(problem):
     pb, d0, beta = problem
     value, _, det = O.value_and_grad(pb, d0, beta)
-    assert value == pytest.approx(pb.prior.log_density(np.asarray(d0), beta) + float(direct(pb, d0)), rel=1e-10)
-    g_direct = np.asarray(jax.grad(lambda d: direct(pb, d))(d0))
+    uses = pb.uses()
+    v_direct, g_direct = jax.jit(jax.value_and_grad(lambda d: direct(pb, d, uses)))(d0)  # compiled as one
+    g_direct = np.asarray(g_direct)
+    assert value == pytest.approx(pb.prior.log_density(np.asarray(d0), beta) + float(v_direct), rel=1e-10)
     np.testing.assert_allclose(det["grad_d_data"], g_direct, rtol=1e-6, atol=1e-8 * np.abs(g_direct).max())
     # the law matters: with a constant background of the same level at 20 m the value differs
     flat = dataclasses.replace(pb, theta=dataclasses.replace(pb.theta, noise_slope=0.0, noise_power=0.0))
@@ -142,9 +126,37 @@ def test_objective_carries_the_law_and_the_offsets(problem):
             _, du = jax.jvp(lambda x, s=s: log_mean(s, x), (uu,), (jnp.ones_like(uu),))
             np.testing.assert_allclose(pw[p][1][:, c], np.asarray(dS), rtol=1e-9)
             np.testing.assert_allclose(pw[p][2][:, c], np.asarray(du), rtol=1e-9)
-    # and the shadow rows are finite and nonzero on dark blocks that predict an echo
-    rows = ggn.shadow_rows(pb, S, u_hat)
-    assert all(np.all(np.isfinite(r)) for r in rows) and any(np.any(r != 0) for r in rows)
+
+
+@pytest.mark.parametrize("temper,model_sd,mode_grid", [(1.0, 0.0, 0), (0.5, 0.5, 0), (1.0, 0.5, 5), (0.5, 0.0, 5)])
+def test_data_term_with_offsets_under_the_switches(problem, temper, model_sd, mode_grid):
+    r"""With the law and per-ping offsets, under each case of temper, model error and grid of mode starts (each switch at
+    both values, as in `test_inference_objective`): the data term's value and :math:`\nabla_S` against `laplace_ping_side`
+    summed ping-side by ping-side with each ping's offset; the GGN weights vanish off the scored bins and are at most
+    :math:`\tau L_\mathrm{ping}`."""
+    pb0, d0, beta = problem
+    th = dataclasses.replace(pb0.theta, model_sd=model_sd)
+    pb = dataclasses.replace(pb0, theta=th, temper=temper, mode_grid=mode_grid)
+    _, _, det = O.value_and_grad(pb, d0, beta)
+    uses = pb.uses()
+
+    def total(S):
+        out = 0.0
+        for p in range(2):
+            off = jnp.asarray(pb.kappa_offset[p], dtype=float)
+            for c in (0, 1):
+                one = jax.vmap(lambda y, s, use, o, c=c: F.laplace_ping_side(th, c, pb.dr, y, s, use, offset=o,
+                                                                            temper=temper, grid=mode_grid)[0])
+                out = out + one(jnp.asarray(pb.y[p][:, c]), S[p][:, c], jnp.asarray(uses[p][:, c]), off).sum()
+        return out
+
+    v, gS = jax.jit(jax.value_and_grad(total))([jnp.asarray(S) for S in det["S"]])
+    assert det["data"] == pytest.approx(float(v), rel=1e-10)
+    g_ref = O.data_vjp(pb, d0, [np.asarray(g) for g in gS])
+    np.testing.assert_allclose(det["grad_d_data"], g_ref, rtol=1e-6, atol=1e-8 * np.abs(g_ref).max())
+    W = ggn.ping_weights(pb, det["S"], det["u"], uses)
+    for p in range(2):
+        assert np.all(W[p][0][~uses[p]] == 0.0) and np.all(W[p][0] <= temper * th.L_ping + 1e-12)
 
 
 def test_calibrate_and_first_echo_under_the_law():

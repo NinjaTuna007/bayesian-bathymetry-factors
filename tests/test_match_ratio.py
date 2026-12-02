@@ -1,5 +1,6 @@
 import dataclasses
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ from bbf.match.ratio import (
     fisher_rows,
     log_ratio_match,
 )
+from bbf.ping.render import unit_intensity_footprint
 
 
 def _two_cells():
@@ -42,6 +44,36 @@ def test_reflectivity_cancels_within_a_cell():
     assert abs(float(log_ratio_match(other, a)) - base) > 1e-3
 
 
+def log_ratio_pdf(e, ka, kb):
+    r""":math:`\log p(e \mid k_a, k_b)`, the density of :math:`e = \log(G_b / G_a)` for unit-mean gammas of shapes :math:`k_a, k_b`.
+
+    :math:`t = (k_b / k_a) e^e` is beta-prime distributed with parameters :math:`(k_b, k_a)`.
+    """
+    from scipy.special import betaln
+    lt = np.log(kb / ka) + e
+    return kb * lt - (ka + kb) * np.logaddexp(0.0, lt) - betaln(ka, kb)
+
+
+@pytest.mark.parametrize("ka,kb", [(0.48, 0.48), (3.0, 11.0), (40.0, 7.5)])
+def test_log_ratio_pdf_normalised_and_matches_simulation(ka, kb):
+    """The reference density: normalised, with the mean and variance of the log-ratio of simulated gammas, and their
+    histogram around the mode."""
+    from scipy.special import digamma, polygamma
+    x = np.linspace(-60, 60, 400001)
+    p = np.exp(log_ratio_pdf(x, ka, kb))
+    assert np.trapezoid(p, x) == pytest.approx(1.0, abs=1e-6)
+    rng = np.random.default_rng(0)
+    e = np.log(rng.gamma(kb, 1 / kb, 400000)) - np.log(rng.gamma(ka, 1 / ka, 400000))
+    mean = digamma(kb) - np.log(kb) - digamma(ka) + np.log(ka)
+    var = polygamma(1, ka) + polygamma(1, kb)
+    assert np.trapezoid(x * p, x) == pytest.approx(mean, abs=1e-6)
+    assert e.mean() == pytest.approx(mean, abs=4 * np.sqrt(var / e.size))
+    assert e.var() == pytest.approx(var, rel=0.02)
+    hist, edges = np.histogram(e, bins=20, range=(mean - 1.5 * np.sqrt(var), mean + 1.5 * np.sqrt(var)))
+    mid = 0.5 * (edges[1:] + edges[:-1])
+    np.testing.assert_allclose(hist / (e.size * np.diff(edges)), np.exp(log_ratio_pdf(mid, ka, kb)), rtol=0.05)
+
+
 def test_two_visits_is_the_log_ratio_density_up_to_the_data():
     """For one cell with two visits the term moves with the predicted ratio exactly as log p(e | k_a, k_b)."""
     a = RatioAssignment(unit=[np.array([[[0, 0, 1]]])], unit_cell=np.array([0, 0]), n_cells=1,
@@ -52,8 +84,8 @@ def test_two_visits_is_the_log_ratio_density_up_to_the_data():
         vals.append(float(log_ratio_match([jnp.asarray(Ib)], a)))
         ka, kb = 0.9 * 2.0**2 / 2.0, 0.9  # shapes of the two sums: two equal bins, one bin
         e = np.log(5.0 / ratio) - np.log(2.0 / 2.0)
-        refs.append(float(Mt.log_ratio_pdf(e, ka, kb)))
-    np.testing.assert_allclose(np.diff(vals), np.diff(refs), rtol=1e-10)
+        refs.append(float(log_ratio_pdf(e, ka, kb)))
+    np.testing.assert_allclose(np.diff(vals), np.diff(refs), rtol=1e-10)  # the reference: see the test above
 
 
 def test_assign_splits_visits_by_pass_and_gap():
@@ -104,6 +136,13 @@ def test_fisher_rows_give_the_cell_fisher_information():
 DEPTH, SONAR_Z, N_BINS, DR = 20.0, -5.0, 300, 0.1
 
 
+def footprints(m, d, poses, th, u, n_bins, dr):
+    """Footprints (n, 2, n_bins, 2) of the bins of every pose, one ping-side at a time (`render.unit_intensity_footprint`)."""
+    f = [jax.jit(lambda d, pose, side=side: unit_intensity_footprint(m, d, pose, side, th, u, n_bins, dr)[1])
+         for side in (0, 1)]  # compiled: op by op it compiles every op
+    return np.stack([np.stack([np.asarray(f[side](d, pose)) for side in (0, 1)]) for pose in jnp.asarray(poses)])
+
+
 @pytest.fixture(scope="module")
 def problem():
     """Two passes over a ridge, with a reflectivity that varies over the ground, and the ratio match."""
@@ -126,7 +165,7 @@ def problem():
     prior = PR.Prior(m, 5.0, 2.0, mu_beta=np.array([0.0, 0.0, DEPTH]), Sigma_beta=np.diag([0.01, 0.01, 25.0]))
     pb = O.Problem(mesh=m, prior=prior, theta=th, poses=poses, y=ys, labels=labels, u=u, dr=DR, chunk=5)
     d0 = d_true + 0.3 * np.sin(v[:, 1] / 3.0)
-    fp = [Mt.footprints(m, jnp.asarray(d0), pp, th, u, N_BINS, DR) for pp in poses]
+    fp = [footprints(m, jnp.asarray(d0), pp, th, u, N_BINS, DR) for pp in poses]
     ra = assign(fp, times, ys, pb.uses_all(), th.L, RatioMatch(cell=1.0))
     return dataclasses.replace(pb, ratio=ra), d0, np.array([0.0, 0.0, DEPTH])
 
@@ -179,30 +218,6 @@ def test_held_gains_give_a_consistent_gradient_and_curvature(problem):
     assert abs(sp.csr_matrix(H - H.T)).max() < 1e-9 * abs(H).max()
 
 
-def test_shared_gain_scores_the_ping_bins_at_the_held_gain(problem):
-    """With `shared_gain` the ping factor's gain is the held one, and gradient and curvature stay consistent."""
-    from bbf.inference import ggn
-    from bbf.inference.loop import jacobians
-    pb, d0, beta = problem
-    held = dataclasses.replace(pb, ratio_gain=O.ratio_gains(pb, O.render(pb, d0)))
-    shared = dataclasses.replace(held, shared_gain=True)
-    _, (gd, _), det = O.value_and_grad(shared, d0, beta)
-    for p, g in enumerate(shared.ratio_gain):
-        np.testing.assert_allclose(det["u"][p], g)  # the ping factor's gain is the shared one
-    assert O.value(shared, d0, beta) != pytest.approx(O.value(held, d0, beta), rel=1e-12)
-    rng = np.random.default_rng(5)
-    for _ in range(2):
-        e = rng.standard_normal(pb.mesh.n_vertices) * (np.abs(pb.mesh.vertices[:, 0]) < 20)
-        h = 1e-5
-        fd = (O.value(shared, d0 + h * e, beta) - O.value(shared, d0 - h * e, beta)) / (2 * h)
-        assert gd @ e == pytest.approx(fd, rel=1e-4)
-    H = ggn.assemble(shared, jacobians(shared, d0), det["S"], det["u"], u_ratio=det["u_ratio"])
-    lay = ggn.layout(shared)
-    n = shared.mesh.n_vertices
-    assert abs(sp.csr_matrix(H - H.T)).max() < 1e-9 * abs(H).max()
-    assert abs(sp.csr_matrix(H)[:n, lay["u"]:lay["u"] + 2 * sum(len(q) for q in shared.poses)]).sum() == 0  # no d-u terms
-
-
 def _two_visits(mismatch, spread, L=13.0, nb=20, model_sd=0.0, hold=True):
     """One cell, two visits of nb bins predicted equal in total; the second measured brighter by exp(mismatch)."""
     from bbf.match.ratio import visit_shapes
@@ -246,9 +261,15 @@ def _target_problem(problem, temper=0.5):
     return with_ratio(base, d0, times, RatioMatch(cell=1.0, model_sd=0.3), log=lambda _: None), d0, beta
 
 
-def test_gradient_with_the_ratio_match_matches_finite_differences_per_vertex(problem):
+@pytest.fixture(scope="module")
+def target(problem):
+    """`_target_problem` at temper 0.5, built (and its data term compiled) once for the tests that share it."""
+    return _target_problem(problem)
+
+
+def test_gradient_with_the_ratio_match_matches_finite_differences_per_vertex(target):
     """d ell / d d_i of the full objective, at single vertices the matched cells see, against central differences."""
-    pb, d0, beta = _target_problem(problem)
+    pb, d0, beta = target
     assert pb.ratio is not None and pb.ratio.shape is not None and pb.ratio_gain is not None
     assert pb.ratio.n_cells > 20
     # the ratio term is in the value, tempered: without it the value changes
@@ -283,13 +304,13 @@ def test_the_ratio_term_is_tempered(problem):
     assert share[1] == pytest.approx(0.5 * share[0], rel=1e-9)
 
 
-def test_ggn_with_the_ratio_rows_is_positive_definite(problem):
+def test_ggn_with_the_ratio_rows_is_positive_definite(target):
     """The undamped GGN with the ratio rows factorises; the ratio rows alone are symmetric positive semidefinite."""
     from sksparse.cholmod import cho_factor
 
     from bbf.inference import ggn
     from bbf.inference.loop import jacobians
-    pb, d0, beta = _target_problem(problem)
+    pb, d0, beta = target
     _, _, det = O.value_and_grad(pb, d0, beta)
     J = jacobians(pb, d0)
     H = ggn.assemble(pb, J, det["S"], det["u"], fr=det["first_return"], hz=det["horizon"], u_ratio=det["u_ratio"])
@@ -300,7 +321,7 @@ def test_ggn_with_the_ratio_rows_is_positive_definite(problem):
                       u_ratio=det["u_ratio"])
     Hr = sp.csr_matrix(H - H0)
     n = pb.mesh.n_vertices
-    assert abs(Hr[n:, :]).sum() < 1e-9 * abs(Hr).sum()  # no entries outside the depths (gains held, psi fixed)
+    assert abs(Hr[n:, :]).sum() < 1e-9 * abs(Hr).sum()  # no entries outside the depths (gains held)
     ev = np.linalg.eigvalsh(Hr[:n, :n].toarray())
     assert ev.max() > 0 and ev.min() > -1e-8 * ev.max()
 
@@ -328,9 +349,6 @@ def test_infer_with_the_ratio_match_ascends_as_predicted():
     beta = np.array([0.0, 0.0, 20.0])
     prior = PR.Prior(m, 5.0, 2.0, mu_beta=beta, Sigma_beta=np.diag([0.01, 0.01, 4.0]))
     lines = []
-    with pytest.raises(ValueError):
-        infer(passes, m, prior, th, np.full(m.n_vertices, 20.0), beta, u, rounds=1, inner=1, calib_every=3, chunk=9,
-              refl=Mt.Reflectivity(m, 4.0, 0.7), ratio=RatioMatch(), log=lambda _: None)
     out = infer(passes, m, prior, th, np.full(m.n_vertices, 20.0), beta, u, rounds=2, inner=4, calib_every=3, chunk=9,
                 ratio=RatioMatch(cell=1.0, model_sd=0.3), log=lines.append)
     assert sum("ratio match:" in s for s in lines) == 2 and sum("shapes held" in s for s in lines) == 2
@@ -348,8 +366,9 @@ def test_infer_with_the_ratio_match_ascends_as_predicted():
     assert 0.5 < np.median(rho) < 2.0, rho
 
 
-def _brute_assign(fp, times, ys, uses, key_of, gap, min_visits):
-    """Reference: the visits (sets of (pass, flat bin)) of matched cells, by a dict over cell keys."""
+def _brute_assign(fp, times, ys, uses, key_of, gap, min_visits, min_bins=1):
+    """Reference: the visits (sets of (pass, flat bin)) of matched cells, by a dict over cell keys; visits of fewer than
+    `min_bins` bins are dropped before a cell's visits are counted."""
     recs = {}
     for p, (q, t, y, use) in enumerate(zip(fp, times, ys, uses)):
         n, _, B = use.shape
@@ -371,6 +390,7 @@ def _brute_assign(fp, times, ys, uses, key_of, gap, min_visits):
                 cur = []
             cur.append(r)
         visits.append(cur)
+        visits = [v for v in visits if len(v) >= min_bins]
         if len(visits) >= min_visits:
             out |= {frozenset((p, i) for p, _, i in v) for v in visits}
     return out
@@ -413,6 +433,28 @@ def test_square_cells_are_the_default_and_unchanged():
     np.testing.assert_array_equal(a.Y, b.Y)
 
 
+def test_visits_with_too_few_bins_stay_in_the_ping_factor():
+    """`RatioMatch.min_bins`: a visit of fewer bins leaves the cell, and a cell left with fewer than `min_visits` visits is
+    not matched; their bins stay with the ping factor (`Problem.uses`). Against the reference with the same rule."""
+    rng = np.random.default_rng(10)
+    fp, times, ys, uses = _random_bins(rng, extent=2.5)  # few cells: visits of several bins
+    key = lambda q: tuple(np.floor(q / 1.0).astype(int))
+    one = assign(fp, times, ys, uses, 1.0, RatioMatch(cell=1.0, gap=5.0))
+    three = assign(fp, times, ys, uses, 1.0, RatioMatch(cell=1.0, gap=5.0, min_bins=3))
+    assert _visits_of(one) == _brute_assign(fp, times, ys, uses, key, 5.0, 2)
+    ref = _brute_assign(fp, times, ys, uses, key, 5.0, 2, min_bins=3)
+    assert _visits_of(three) == ref and all(len(v) >= 3 for v in ref)
+    assert 0 < three.n_units < one.n_units  # the rule bites here, and leaves visits to match
+    dropped = sum(int((m1 & ~m3).sum()) for m1, m3 in zip(one.matched(), three.matched()))
+    assert dropped > 0 and all(not (m3 & ~m1).any() for m1, m3 in zip(one.matched(), three.matched()))
+    # every visit kept is in a cell of at least two kept visits, and Y sums only the kept bins
+    assert np.all(np.bincount(three.unit_cell, minlength=three.n_cells) >= 2)
+    Y = np.zeros(three.n_units)
+    for y, u in zip(ys, three.unit):
+        np.add.at(Y, u[u >= 0], y[u >= 0])
+    np.testing.assert_allclose(three.Y, Y)
+
+
 def test_ring_cells_group_bins_by_the_patch_of_their_face():
     m = M.build(-3.0, 3.0, -3.0, 3.0, h=1.0, origin=(0.0, 0.0))
     patch = M.ring_patches(m)
@@ -424,10 +466,11 @@ def test_ring_cells_group_bins_by_the_patch_of_their_face():
     with pytest.raises(ValueError):
         RatioMatch(cells="hex")
     a = assign(fp, times, ys, uses, 1.0, rm, m)
+    locate = jax.jit(lambda q: M.locate(m, q))  # compiled once: op by op every bin's lookup compiles again
 
     def key_of(q):
-        tri, _, inside = M.locate(m, q)
-        return int(patch[int(tri)]) if bool(inside) else None
+        tri, _, inside = locate(jnp.asarray(q)[None])
+        return int(patch[int(tri[0])]) if bool(inside[0]) else None
 
     ref = _brute_assign(fp, times, ys, uses, key_of, 5.0, 2)
     assert a.n_units > 10 and _visits_of(a) == ref
@@ -449,13 +492,13 @@ def test_ring_cells_group_bins_by_the_patch_of_their_face():
     np.testing.assert_allclose(a.Y, Y)
 
 
-def test_render_footprints_match_the_render_and_cells_footprints(problem):
+def test_render_footprints_match_the_render_and_each_ping_sides_footprints(problem):
     pb, d0, _ = problem
     S, fp = O.render_footprints(pb, d0)
     for Sp, Rp in zip(S, O.render(pb, d0)):
         np.testing.assert_allclose(Sp, Rp, rtol=1e-12, atol=0)
     for qp, pp in zip(fp, pb.poses):
-        ref = Mt.footprints(pb.mesh, jnp.asarray(d0), pp, pb.theta, pb.u, pb.n_bins, pb.dr)
+        ref = footprints(pb.mesh, jnp.asarray(d0), pp, pb.theta, pb.u, pb.n_bins, pb.dr)
         np.testing.assert_allclose(qp, ref, rtol=1e-12, atol=1e-12)
         assert np.isfinite(qp).any() and np.array_equal(np.isnan(qp), np.isnan(ref))
 
@@ -463,6 +506,7 @@ def test_render_footprints_match_the_render_and_cells_footprints(problem):
 def test_padded_ratio_match_equals_the_plain_one():
     """With held shapes, the fixed-size form gives the same value and gradient, whatever the padding."""
     import jax
+
     from bbf.match.ratio import log_ratio_match_padded, padded
     a = dataclasses.replace(_two_cells(), shape=np.array([1.1, 2.0, 0.7, 3.0, 1.4]))
     rng = np.random.default_rng(6)
@@ -527,14 +571,25 @@ def test_infer_with_visits_every_step_reassigns_and_ascends():
     beta = np.array([0.0, 0.0, 20.0])
     prior = PR.Prior(m, 5.0, 2.0, mu_beta=beta, Sigma_beta=np.diag([0.01, 0.01, 4.0]))
     lines = []
+    rm = RatioMatch(cell=1.0, model_sd=0.3, per_step=True)
     out = infer(passes, m, prior, th, np.full(m.n_vertices, 20.0), beta, u, rounds=1, inner=3, calib_every=3, chunk=9,
-                ratio=RatioMatch(cell=1.0, model_sd=0.3, per_step=True), coarse=8.0, log=lines.append)
+                ratio=rm, coarse=8.0, log=lines.append)
     steps = [h for r in out["history"] for h in r["gn"] if "rho" in h]
     assert len(steps) >= 2 and all(h["gain"] > 0 for h in steps)
     assert sum("reassigned (" in s for s in lines) == len(steps)
     assert any("last ratio assignment" in s for s in lines)
     pb = out["problem"]
     assert pb.ratio is not None and pb.ratio.shape is not None and pb.ratio_gain is not None
+    # the last assignment is the one of the final depths, not the round's first
+    _, fp = O.render_footprints(pb, out["d"])
+    ref = assign(fp, [p.t for p in passes], pb.y, pb.uses_all(), float(pb.theta.L), rm, m)
+    for a, b in zip(pb.ratio.unit, ref.unit, strict=True):
+        np.testing.assert_array_equal(a, b)
+    np.testing.assert_array_equal(pb.ratio.unit_cell, ref.unit_cell)
+    np.testing.assert_allclose(pb.ratio.Y, ref.Y, rtol=1e-12)
+    _, fp0 = O.render_footprints(pb, np.full(m.n_vertices, 20.0))
+    first = assign(fp0, [p.t for p in passes], pb.y, pb.uses_all(), float(pb.theta.L), rm, m)
+    assert first.n_units != ref.n_units or any(not np.array_equal(a, b) for a, b in zip(first.unit, ref.unit))
 
 
 def test_cell_reflectivity_recovers_each_cells_scale():

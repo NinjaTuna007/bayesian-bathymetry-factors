@@ -115,8 +115,11 @@ def test_gradients_across_triangle_edges(m):
     directions = {round(math.degrees(math.atan2(*(v[j] - v[i])[::-1])) % 180) for (i, j), _ in picked}
     assert directions == {0, 60, 120}  # all three edge orientations of the lattice
 
-    grad_q = jax.grad(lambda q: M.interpolate(m, d, q).sum())
-    grad_d = jax.grad(lambda d, q: M.interpolate(m, d, q).sum())
+    # compiled once (per shape of q): run op by op every call recompiles the lookup
+    grad_q = jax.jit(jax.grad(lambda q: M.interpolate(m, d, q).sum()))
+    grad_d = jax.jit(jax.grad(lambda d, q: M.interpolate(m, d, q).sum()))
+    interpolate = jax.jit(lambda d, q: M.interpolate(m, d, q))
+    locate = jax.jit(lambda q: M.locate(m, q))
     fg = np.asarray(M.face_gradient(m, d))
     eps = 1e-6
     for (i, j), (t1, t2) in picked:
@@ -125,9 +128,9 @@ def test_gradients_across_triangle_edges(m):
         nrm = np.array([-e[1], e[0]])
         sides = mid + np.array([eps, -eps])[:, None] * nrm
         # depth is continuous: both sides agree with the edge value to first order in eps
-        on_edge = float(M.interpolate(m, d, mid[None])[0])
+        on_edge = float(interpolate(d, jnp.asarray(mid[None]))[0])
         assert on_edge == pytest.approx(float((d[i] + d[j]) / 2), abs=1e-9)
-        np.testing.assert_allclose(M.interpolate(m, d, sides), on_edge, atol=10 * eps)
+        np.testing.assert_allclose(interpolate(d, jnp.asarray(sides)), on_edge, atol=10 * eps)
         # the hat-function weights are continuous: half on each edge vertex, from either side
         for q in (mid, *sides):
             g = np.asarray(grad_d(d, jnp.asarray(q[None])))
@@ -135,10 +138,10 @@ def test_gradients_across_triangle_edges(m):
             expect[[i, j]] = 0.5
             np.testing.assert_allclose(g, expect, atol=1e-5)
         # the spatial gradient is one-sided: each side gives its own face's gradient
-        tri_sides = {int(t) for t in np.asarray(M.locate(m, sides)[0])}
+        tri_sides = {int(t) for t in np.asarray(locate(jnp.asarray(sides))[0])}
         assert tri_sides == {t1, t2}
         for q in sides:
-            t = int(M.locate(m, q[None])[0][0])
+            t = int(locate(jnp.asarray(q[None]))[0][0])
             np.testing.assert_allclose(grad_q(jnp.asarray(q[None]))[0], fg[t], atol=1e-9)
         # on the edge itself it is finite and belongs to one of the two faces
         g_mid = np.asarray(grad_q(jnp.asarray(mid[None]))[0])

@@ -28,11 +28,23 @@ def simulate(theta, side, S, u, rng):
     return np.where(spike, gamma_dist.rvs(1.0, scale=I_sp, random_state=rng), main)
 
 
+_COMPILED = {}
+
+
+def compiled(theta, side):
+    """(`F.log_ping_side`, `F.mode`) of one theta and side, compiled once: op by op every call compiles the Newton loop."""
+    key = (id(theta), side)
+    if key not in _COMPILED:  # theta is kept in the entry, so its id stays its own
+        _COMPILED[key] = (theta, jax.jit(lambda y, S, use: F.log_ping_side(theta, side, DR, y, S, use)),
+                          jax.jit(lambda y, S, use: F.mode(theta, side, DR, y, S, use)))
+    return _COMPILED[key][1:]
+
+
 def quadrature(theta, side, y, S, use=None):
     """Reference: :math:`\\log \\int e^{F(u)} du` on a fine grid around the mode."""
     use = np.ones(S.shape, bool) if use is None else use
     Fu, _, _ = F._objective(theta, side, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use))
-    u_hat, H = F.mode(theta, side, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use))
+    u_hat, H = compiled(theta, side)[1](jnp.asarray(y), jnp.asarray(S), jnp.asarray(use))
     sd = 1 / math.sqrt(float(H))
     grid = float(u_hat) + np.linspace(-12, 12, 4001) * sd
     vals = np.asarray(jax.jit(jax.vmap(Fu))(jnp.asarray(grid)))
@@ -65,9 +77,10 @@ def test_laplace_matches_quadrature(eps, noise, seabed_only):
     use = S > 0 if seabed_only else np.ones(N_BINS, bool)
     for side, u_true in ((PORT, 0.4), (STARBOARD, -0.7)):
         y = simulate(th, side, S, u_true, rng)
-        lap = float(F.log_ping_side(th, side, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use)))
+        lap_f, mode_f = compiled(th, side)
+        lap = float(lap_f(jnp.asarray(y), jnp.asarray(S), jnp.asarray(use)))
         assert lap == pytest.approx(quadrature(th, side, y, S, use), abs=0.02)
-        u_hat, H = F.mode(th, side, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use))
+        u_hat, H = mode_f(jnp.asarray(y), jnp.asarray(S), jnp.asarray(use))
         assert float(u_hat) == pytest.approx(u_true, abs=4 / math.sqrt(float(H)))
 
 
@@ -80,10 +93,11 @@ def test_mode_has_implicit_derivative():
     use = jnp.ones(N_BINS, bool)
     dS = jnp.asarray(S * rng.uniform(-0.5, 0.5, N_BINS))
 
+    @jax.jit
     def u_of(t):
         return F.mode(th, PORT, DR, y, jnp.asarray(S) + t * dS, use)[0]
 
-    _, jv = jax.jvp(u_of, (0.0,), (1.0,))
+    _, jv = jax.jit(lambda t: jax.jvp(u_of, (t,), (1.0,)))(0.0)
     eps = 1e-5
     assert float(jv) == pytest.approx(float((u_of(eps) - u_of(-eps)) / (2 * eps)), rel=1e-4)
 
@@ -94,9 +108,10 @@ def test_use_mask_and_nonpositive_bins_are_left_out():
     S = fake_S(rng)
     y = simulate(th, STARBOARD, S, 0.0, rng)
     use = rng.random(N_BINS) < 0.7
-    masked = float(F.log_ping_side(th, STARBOARD, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use)))
+    lap = compiled(th, STARBOARD)[0]
+    masked = float(lap(jnp.asarray(y), jnp.asarray(S), jnp.asarray(use)))
     y2 = np.where(use, y, -1.0)  # same bins removed by y <= 0 instead
-    assert masked == pytest.approx(float(F.log_ping_side(th, STARBOARD, DR, jnp.asarray(y2), jnp.asarray(S))))
+    assert masked == pytest.approx(float(lap(jnp.asarray(y2), jnp.asarray(S), jnp.ones(N_BINS, bool))))
 
 
 @pytest.fixture(scope="module")
@@ -115,9 +130,15 @@ U = Rn.u_grid(N_BINS, DR, du=0.01)
 def simulate_ping(m, d, th, rng):
     y = []
     for side in (PORT, STARBOARD):
-        S = np.asarray(Rn.unit_intensity(m, d, POSE, side, th, U, N_BINS, DR))
+        S = np.asarray(jax.jit(lambda d, side=side: Rn.unit_intensity(m, d, POSE, side, th, U, N_BINS, DR))(d))
         y.append(simulate(th, side, S, rng.normal(0.0, 0.5), rng))
     return np.stack(y)
+
+
+def ping_factor(m, d, y, th):
+    r"""Log ping factor :math:`\log p(y_t \mid d, x_t)` of `POSE`, summed over port and starboard."""
+    return sum(F.log_ping_side(th, side, DR, y[side], Rn.unit_intensity(m, d, POSE, side, th, U, N_BINS, DR))
+               for side in (PORT, STARBOARD))
 
 
 def test_factor_gradient_matches_finite_differences(scene):
@@ -127,8 +148,9 @@ def test_factor_gradient_matches_finite_differences(scene):
     v = m.vertices
     dd = jnp.asarray(np.sin(v[:, 0] / 4) * np.cos(v[:, 1] / 6))
 
+    @jax.jit
     def f(t):
-        return F.log_ping_factor(m, d + t * dd, POSE, y, th, U, DR)
+        return ping_factor(m, d + t * dd, y, th)
 
     _, jv = jax.jvp(f, (0.0,), (1.0,))
     eps = 1e-6
@@ -142,7 +164,7 @@ def test_factor_peaks_at_true_depths(scene):
     rng = np.random.default_rng(5)
     y = jnp.asarray(simulate_ping(m, d, th, rng))
     v = m.vertices
-    f = jax.jit(lambda dd: F.log_ping_factor(m, dd, POSE, y, th, U, DR))
+    f = jax.jit(lambda dd: ping_factor(m, dd, y, th))
     ts = np.linspace(-1, 1, 21)
     for k in range(3):
         a, b = rng.uniform(3, 8, 2)
@@ -185,11 +207,13 @@ def test_mode_from_a_grid_does_not_depend_on_the_start():
     y = simulate(th, 0, S, 0.4, rng)
     args = (th, 0, DR, jnp.asarray(y), jnp.asarray(S), jnp.ones(N_BINS, bool))
     Fu = F._objective(*args)[0]
-    grid = [float(F.mode(*args, u0=jnp.asarray(u0), grid=49)[0]) for u0 in (-4.0, 0.0, 5.0)]
+    from_grid = jax.jit(lambda u0: F.mode(*args, u0=u0, grid=49)[0])  # compiled once for the three starts
+    from_start = jax.jit(lambda u0: F.mode(*args, u0=u0)[0])
+    grid = [float(from_grid(jnp.asarray(u0))) for u0 in (-4.0, 0.0, 5.0)]
     assert max(grid) - min(grid) < 1e-6
     assert grid[0] == pytest.approx(0.4, abs=0.1)
     for u0 in (-4.0, 0.0, 5.0):  # never worse than the mode found from that start alone
-        assert float(Fu(grid[0])) >= float(Fu(F.mode(*args, u0=jnp.asarray(u0))[0])) - 1e-6
+        assert float(Fu(grid[0])) >= float(Fu(from_start(jnp.asarray(u0)))) - 1e-6
 
 
 def test_temper_scales_the_bins_and_not_the_prior():
@@ -202,3 +226,38 @@ def test_temper_scales_the_bins_and_not_the_prior():
     u, m = 0.3, th.at(0).log_kappa_mean
     assert float(half(u) - half(m)) == pytest.approx(0.5 * float(full(u) - full(m)) - 0.25 * ((u - m) / 0.8) ** 2,
                                                      rel=1e-9)
+
+
+def test_model_error_gives_the_ping_factor_the_shape_L_ping():
+    r"""`Theta.model_sd` :math:`s`: the ping factor's main component has shape :math:`L / (1 + L s^2)` (`Theta.L_ping`).
+
+    :math:`F(u)` against the mixture written out with scipy at that shape, and the Laplace term and mode against a
+    theta that carries the reduced shape as its :math:`L` and no model error; the labels' shape stays :math:`L`."""
+    from bbf.ping import shadow as Sh
+    s, L = 0.5, 2.5
+    th = Theta(noise=1e-7, L=L, eps=0.05, eta=1e-3, zeta=1e-3, ell=1.0, log_kappa_mean=0.0, log_kappa_std=0.8,
+               gain_db=[[0.0, 0.1, 2.0], [0.0, 0.05, 3.0]], model_sd=s)
+    assert th.L_ping == pytest.approx(L / (1 + L * s**2), rel=1e-15) and th.L_ping < L
+    assert Theta(**{**th.__dict__, "model_sd": 0.0}).L_ping == L
+    reduced = Theta(**{**th.__dict__, "L": th.L_ping, "model_sd": 0.0})
+    rng = np.random.default_rng(12)
+    S = fake_S(rng)
+    y = simulate(reduced, STARBOARD, S, 0.3, rng)
+    use = np.ones(N_BINS, bool)
+    use[:50] = False
+    Fu, _, _ = F._objective(th, STARBOARD, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use), temper=0.7)
+    st = th.at(STARBOARD)
+    for u in (-0.5, 0.3, 1.0):
+        I_bar, I_sp = (np.asarray(a) for a in F.predicted(jnp.asarray(S), u, th, STARBOARD, DR))
+        mix = np.log((1 - st.eps) * gamma_dist.pdf(y, th.L_ping, scale=I_bar / th.L_ping)
+                     + st.eps * gamma_dist.pdf(y, 1.0, scale=I_sp))
+        prior = -0.5 * (u / 0.8) ** 2 - math.log(0.8) - 0.5 * math.log(2 * math.pi)
+        assert float(Fu(u)) == pytest.approx(0.7 * mix[use].sum() + prior, rel=1e-10)
+    args = (STARBOARD, DR, jnp.asarray(y), jnp.asarray(S), jnp.asarray(use))
+    v1, u1 = F.laplace_ping_side(th, *args)
+    v2, u2 = F.laplace_ping_side(reduced, *args)
+    assert float(v1) == pytest.approx(float(v2), rel=1e-12) and float(u1) == pytest.approx(float(u2), abs=1e-12)
+    v0, _ = F.laplace_ping_side(Theta(**{**th.__dict__, "model_sd": 0.0}), *args)
+    assert abs(float(v0) - float(v1)) > 1.0  # the shape matters
+    # the labels keep L: their threshold is the speckle's
+    assert Sh.threshold(th) == Sh.threshold(Theta(**{**th.__dict__, "model_sd": 0.0})) != Sh.threshold(reduced)

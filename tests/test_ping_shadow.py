@@ -37,8 +37,24 @@ def test_false_alarm_rate_on_noise():
     assert rate == pytest.approx(th.label_fa, abs=4 * np.sqrt(th.label_fa / 20000))
 
 
+def detection(S, th, side, floor=None, gain=None):
+    r"""Lit probability :math:`\epsilon_B + (1 - \epsilon_B) D(m)` of blocks of constant S at :math:`\kappa = 1`.
+
+    :math:`D(m)` is the chance a :math:`\mathrm{Gam}(BL)` block mean with mean :math:`m = 1 + S / N` (relative to
+    the noise) passes the threshold, and :math:`\epsilon_B` the chance a spike lights the block. With `floor` :math:`F`
+    the bins' noise is the floor itself and the echo is gained, :math:`m = 1 + g S / F`, with g the bins' gain
+    (default 1); the floor is constant across the blocks.
+    """
+    from scipy.special import gammaincc
+    k = th.block * th.L
+    gS = np.asarray(S) * (1.0 if gain is None else np.asarray(gain))
+    m = 1 + gS.reshape(-1, th.block).mean(axis=1) / (th.at(side).noise if floor is None else floor)
+    eps_b = 1 - (1 - th.at(side).eps) ** th.block
+    return eps_b + (1 - eps_b) * gammaincc(k, k * Sh.threshold(th) / m)
+
+
 def test_detection_matches_simulation_and_rises_with_snr():
-    """With S constant within blocks the moment-matched block mean is exact."""
+    """With S constant within blocks the block mean's law is exact, so the labels' lit rate is predicted."""
     th = make_theta()
     rng = np.random.default_rng(1)
     n_blocks = 4000
@@ -46,47 +62,62 @@ def test_detection_matches_simulation_and_rises_with_snr():
         S = np.full(8 * n_blocks, snr * th.at(STARBOARD).noise)  # :math:`\kappa = 1`
         y = simulate(th, STARBOARD, S, 0.0, rng)
         observed = Sh.block_labels(y, th, STARBOARD, DR).mean()
-        predicted = float(Sh.lit_probability(jnp.asarray(S), 0.0, th, STARBOARD).mean())
+        predicted = float(detection(S, th, STARBOARD).mean())
         assert observed == pytest.approx(predicted, abs=0.03)
-    p = [float(Sh.lit_probability(jnp.full(8, s * 1e-7), 0.0, th, STARBOARD)[0]) for s in (0, 1, 3, 10, 30)]
+    assert detection(np.zeros(8), th, STARBOARD)[0] == pytest.approx(Sh.noise_lit_rate(th, STARBOARD, 1)[0], rel=1e-9)
+    p = [float(detection(np.full(8, s * 1e-7), th, STARBOARD)[0]) for s in (0, 1, 3, 10, 30)]
     assert np.all(np.diff(p) > 0)
 
 
-@pytest.fixture(scope="module")
-def wall_scene():
-    """True seabed: a wall up to a crest 3 m below the sonar, then a drop back down, so the far
-    side lies in shadow. Model: the wall up to a plateau, which would be lit there."""
-    m = M.build(-40.0, 60.0, -30.0, 30.0, h=1.0, origin=(0.0, 0.0))
-    x = m.vertices[:, 0]
-    wall = np.clip((x - 5.0) / 5.0, 0.0, 1.0)  # 0 before x = 5, 1 after x = 10
-    d_model = DEPTH - 12.0 * wall
-    behind = (x > 12.0)
-    d_true = np.where(behind, DEPTH, d_model)
-    return m, jnp.asarray(d_true), jnp.asarray(d_model), behind
+def test_labels_against_the_floor_match_the_detection_of_the_gained_echo():
+    """Against a measured floor (not the gain times the background), with the echo gained and spikes: the labels' lit
+    rate is the detection probability of the block mean relative to the floor, and it does not move with the gain."""
+    import dataclasses
+    th = dataclasses.replace(make_theta(), floor=np.full((2, 100), 3e-7))
+    st = th.at(STARBOARD)
+    rng = np.random.default_rng(8)
+    n_blocks = 3000
+    r = F.bin_ranges(8 * n_blocks, DR)
+    g = np.exp(np.asarray(F.log_gain(r, st.gain_db)))
+    for level in (0.0, 3e-7, 1e-6):  # the gained echo's level: from no echo to mostly lit
+        S = np.full(8 * n_blocks, level / g.mean())
+        # data whose noise is the floor itself (not g N), plus the gained echo; spikes far above it
+        spike = rng.random(S.size) < st.eps
+        y = np.where(spike, rng.exponential(1e-4, S.size), rng.gamma(th.L, (g * S + 3e-7) / th.L))
+        observed = Sh.block_labels(y, th, STARBOARD, DR).mean()
+        predicted = float(detection(S, th, STARBOARD, floor=3e-7, gain=g).mean())
+        assert observed == pytest.approx(predicted, abs=0.03)
+        if level == 0.0:  # no echo: the noise lit rate
+            assert predicted == pytest.approx(Sh.noise_lit_rate(make_theta(), STARBOARD, 1)[0], rel=1e-9)
+        if level > 0.0:
+            assert 0.2 < predicted < 0.95  # the range where the comparison says something
+        # the labels are the floor's: a steeper gain law in theta changes none of them
+        steep = dataclasses.replace(th, gain_db=np.array([[0.0, 2.0, 0.0], [0.0, 2.0, 0.0]]))
+        np.testing.assert_array_equal(Sh.block_labels(y, steep, STARBOARD, DR), Sh.block_labels(y, th, STARBOARD, DR))
 
 
-def test_shadow_factor_lowers_seabed_behind_crest(wall_scene):
-    """Dark blocks where the model predicts an echo: the factor prefers the drop.
-
-    Locally, less echo can come from raising the plateau towards grazing as well as from
-    lowering it into shadow (the 12 m drop is far outside the linear range), so only the
-    values are compared; the gradient must be finite and reach the seabed behind the wall.
-    """
-    m, d_true, d_model, behind = wall_scene
-    th = make_theta()
-    rng = np.random.default_rng(2)
-    labels, lk = [], jnp.zeros(2)
-    for side in (0, 1):
-        S = np.asarray(Rn.unit_intensity(m, d_true, LEVEL, side, th, U, N_BINS, DR))
-        labels.append(Sh.block_labels(simulate(th, side, S, 0.0, rng), th, side, DR))
-    labels = np.stack(labels)
-
-    def f(d):
-        return Sh.log_shadow_factor(m, d, LEVEL, labels, th, U, DR, N_BINS, lk)
-
-    assert float(f(d_true)) > float(f(d_model))
-    g = np.asarray(jax.grad(f)(d_model))
-    assert np.all(np.isfinite(g)) and np.abs(g[behind]).max() > 0
+def test_onset_valid_leaves_out_the_onset_and_the_rise_after_the_first_echo():
+    """`onset_valid`: blocks within `onset` m before the first echo and, with `after`, within `after` m past it are left
+    out; a NaN first echo leaves every block valid."""
+    nb, bdr = 40, 0.5
+    rb = (np.arange(nb) + 0.5) * bdr
+    r0 = np.array([[10.0, np.nan], [6.3, 14.0]])
+    for after in (0.0, 1.0, 2.5):
+        valid = Sh.onset_valid(r0, nb, bdr, onset=1.5, after=after)
+        assert valid.shape == (2, 2, nb)
+        for t in range(2):
+            for c in (0, 1):
+                if np.isnan(r0[t, c]):
+                    assert valid[t, c].all()
+                    continue
+                out = (rb >= r0[t, c] - 1.5) & (rb < r0[t, c] + after)
+                np.testing.assert_array_equal(valid[t, c], ~out)
+    # after = 0 is the onset alone; a longer after only removes more
+    base = Sh.onset_valid(r0, nb, bdr, onset=1.5)
+    np.testing.assert_array_equal(base, Sh.onset_valid(r0, nb, bdr, onset=1.5, after=0.0))
+    more = Sh.onset_valid(r0, nb, bdr, onset=1.5, after=1.0)
+    assert not (more & ~base).any() and (base & ~more).sum() == 3 * 2  # three finite echoes, 1 m of 0.5 m blocks past each
+    np.testing.assert_array_equal(np.flatnonzero(~more[0, 0]), np.flatnonzero((rb >= 8.5) & (rb < 11.0)))
 
 
 def test_ping_use_combines_labels_and_valid():
@@ -98,28 +129,15 @@ def test_ping_use_combines_labels_and_valid():
     assert not use[1, :8].any() and use[1, 8:24].all()
 
 
-def test_lit_probability_default_equals_spike_formula():
-    """Without a measured rate, p = eps_B + (1 - eps_B) D(m), the earlier form."""
-    from jax.scipy.special import gammainc
-    th = make_theta()
-    S = jnp.asarray(np.linspace(0, 5e-7, 80))
-    p = np.asarray(Sh.lit_probability(S, 0.0, th, STARBOARD))
-    k = th.block * th.L
-    m = 1 + np.asarray(S).reshape(-1, th.block).mean(axis=1) / th.at(STARBOARD).noise
-    eps_b = 1 - (1 - th.at(STARBOARD).eps) ** th.block
-    D = 1 - np.asarray(gammainc(k, k * Sh.threshold(th) / m))
-    np.testing.assert_allclose(p, eps_b + (1 - eps_b) * D, rtol=1e-12)
-
-
-def test_lit_probability_with_measured_rate():
+def test_noise_lit_rate_measured_or_from_the_spike_rate():
     import dataclasses
-    th = dataclasses.replace(make_theta(), wc_lit=np.stack([np.linspace(0.5, 0.0, 10), np.full(10, 0.03)]))
-    dark = np.asarray(Sh.lit_probability(jnp.zeros(80), 0.0, th, 0))
-    np.testing.assert_allclose(dark, np.linspace(0.5, 0.0, 10), atol=1e-12)
-    bright = np.asarray(Sh.lit_probability(jnp.full(80, 1e-3), 0.0, th, 1))
-    assert bright.min() > 0.999
+    th = make_theta()
+    eps_b = 1 - (1 - th.at(0).eps) ** th.block
+    np.testing.assert_allclose(Sh.noise_lit_rate(th, 0, 10), eps_b + (1 - eps_b) * th.label_fa, rtol=1e-12)
+    th = dataclasses.replace(th, wc_lit=np.stack([np.linspace(0.5, 0.0, 10), np.full(10, 0.03)]))
+    np.testing.assert_allclose(Sh.noise_lit_rate(th, 0, 10), np.linspace(0.5, 0.0, 10), atol=1e-12)
     # beyond the measured range the last rate continues
-    assert np.asarray(Sh.lit_probability(jnp.zeros(120), 0.0, th, 1))[-1] == pytest.approx(0.03)
+    assert Sh.noise_lit_rate(th, 1, 15)[-1] == pytest.approx(0.03)
 
 
 def test_water_column_lit_rate_recovers_profile():
@@ -146,8 +164,8 @@ def test_seabed_above_the_waterline_returns_nothing():
     m = M.build(-30.0, 30.0, -10.0, 10.0, h=1.0, origin=(0.0, 0.0))
     d = jnp.full(m.n_vertices, DEPTH)  # seabed at z = -20 (z_ref 0)
     th = make_theta()
-    wet = np.asarray(Rn.unit_intensity(m, d, LEVEL, STARBOARD, th, U, N_BINS, DR))
-    dry = np.asarray(Rn.unit_intensity(m, d, LEVEL, STARBOARD, dataclasses.replace(th, z_water=-25.0), U, N_BINS, DR))
+    wet, dry = (np.asarray(jax.jit(lambda d, t=t: Rn.unit_intensity(m, d, LEVEL, STARBOARD, t, U, N_BINS, DR))(d))
+                for t in (th, dataclasses.replace(th, z_water=-25.0)))  # compiled: op by op compiles every op
     assert wet.sum() > 0 and dry.sum() == 0
 
 
@@ -174,39 +192,3 @@ def test_measured_floor_recovers_a_falling_noise_profile():
     # labels no longer move with the gain
     steep = dataclasses.replace(thf, gain_db=np.array([[0.0, 2.0, 0.0], [0.0, 2.0, 0.0]]))
     np.testing.assert_array_equal(Sh.block_labels(y[:5, 0], thf, 0, DR), Sh.block_labels(y[:5, 0], steep, 0, DR))
-
-
-def test_lit_probability_against_the_floor():
-    """With the floor, no echo gives p0, a strong echo gives 1, and the block mean is matched as simulated."""
-    import dataclasses
-    th = dataclasses.replace(make_theta(), floor=np.full((2, 100), 3e-7))
-    p_dark = np.asarray(Sh.lit_probability(jnp.zeros(80), 0.0, th, 0, DR))
-    np.testing.assert_allclose(p_dark, Sh.noise_lit_rate(th, 0, 10), atol=1e-12)
-    assert np.asarray(Sh.lit_probability(jnp.full(80, 1e-3), 0.0, th, 0, DR)).min() > 0.999
-    with pytest.raises(ValueError):
-        Sh.lit_probability(jnp.zeros(80), 0.0, th, 0)
-    rng = np.random.default_rng(8)
-    st = th.at(STARBOARD)
-    S = np.full(8 * 3000, 3e-8)
-    g = np.exp(np.asarray(F.log_gain(F.bin_ranges(8 * 3000, DR), st.gain_db)))
-    # data whose noise is the floor itself (not g N), plus the gained echo
-    y = rng.gamma(th.L, (g * S + 3e-7) / th.L)
-    observed = Sh.block_labels(y, th, STARBOARD, DR).mean()
-    predicted = float(np.asarray(Sh.lit_probability(jnp.asarray(S), 0.0, th, STARBOARD, DR)).mean())
-    assert 0.1 < predicted < 0.95  # the range where the comparison says something
-    assert observed == pytest.approx(predicted, abs=0.03)
-
-
-def test_gain_ratio_scales_the_predicted_block_mean():
-    """A gain above the one the labels were thresholded with predicts brighter blocks: dark ones get less likely."""
-    th = make_theta()
-    S = jnp.asarray(np.linspace(0, 5e-7, 80))
-    p1 = np.asarray(Sh.lit_probability(S, 0.0, th, STARBOARD))
-    p2 = np.asarray(Sh.lit_probability(S, 0.0, th, STARBOARD, gain_ratio=jnp.full(10, 1.5)))
-    assert (p2 > p1).all()
-    labels = np.zeros(10, bool)
-    assert float(Sh.log_shadow_side(th, STARBOARD, labels, S, 0.0, gain_ratio=jnp.full(10, 1.5))) < float(
-        Sh.log_shadow_side(th, STARBOARD, labels, S, 0.0))
-    # differentiating through log-kappa is what `stop=False` adds
-    g = jax.grad(lambda u, stop: Sh.log_shadow_side(th, STARBOARD, labels, S, u, stop=stop))
-    assert float(g(0.0, True)) == 0.0 and float(g(0.0, False)) < 0.0

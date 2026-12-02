@@ -1,5 +1,6 @@
 import dataclasses
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -56,6 +57,15 @@ def test_scored_blocks_scores_dark_blocks_past_a_far_edge():
     use = Hz.scored_blocks([lab], None, [r0], 1.0, max_gap=3.0, far=[far], far_extent=4.0)[0]
     np.testing.assert_array_equal(np.flatnonzero(use[0, 0]), np.arange(2, 10))  # 6.5..9.5 are within 4 m
     assert not use[0, 1].any()
+    # far_extent 0 (the scripts' default): nothing beyond the far edge is scored, even a dark run that lit seabed closes
+    lab[0, 0, 9] = True  # lit at 9.5, beyond the edge: dark 6..8 is closed by it
+    closed = Hz.scored_blocks([lab], None, [r0], 1.0, max_gap=3.0)[0]
+    assert closed[0, 0, 6:10].all()
+    zero = Hz.scored_blocks([lab], None, [r0], 1.0, max_gap=3.0, far=[far], far_extent=0.0)[0]
+    np.testing.assert_array_equal(zero, closed)  # the far edge adds nothing at extent 0: only what the labels close
+    lab[0, 0, 9] = False
+    zero = Hz.scored_blocks([lab], None, [r0], 1.0, max_gap=3.0, far=[far], far_extent=0.0)[0]
+    np.testing.assert_array_equal(np.flatnonzero(zero[0, 0]), np.arange(2, 6))
 
 
 def test_margin_agrees_with_the_rendered_shadow(scene):
@@ -64,7 +74,8 @@ def test_margin_agrees_with_the_rendered_shadow(scene):
     hz = Hz.Horizon()
     poses = level(0.0)[None]
     mg, den = (a[0] for a in Hz.margins(m, ridge(4.0), poses, P.STARBOARD, TH, U, DR, NBLK, hz))
-    S = np.asarray(P.unit_intensity(m, jnp.asarray(ridge(4.0)), poses[0], P.STARBOARD, TH, U, N_BINS, DR))
+    render = jax.jit(lambda d, pose: P.unit_intensity(m, d, pose, P.STARBOARD, TH, U, N_BINS, DR))  # compiled: op by op compiles every op
+    S = np.asarray(render(jnp.asarray(ridge(4.0)), poses[0]))
     Sb = S.reshape(NBLK, TH.block).mean(1)
     seen = den >= hz.den_min
     shadow, open_ = seen & (mg > 0.2), seen & (mg < -0.2)
@@ -157,10 +168,10 @@ def test_horizon_replaces_the_dark_block_term(scene):
     S = det1["S"]
     ping = 0.0
     uses = pb.uses()
+    side = [jax.jit(lambda y, s, use, c=c: P.log_ping_side(TH, c, DR, y, s, use)) for c in (0, 1)]
     for t in range(len(poses[0])):
         for c in (0, 1):
-            ping += float(P.log_ping_side(TH, c, DR, jnp.asarray(ys[0][t, c]), jnp.asarray(S[0][t, c]),
-                                          jnp.asarray(uses[0][t, c])))
+            ping += float(side[c](jnp.asarray(ys[0][t, c]), jnp.asarray(S[0][t, c]), jnp.asarray(uses[0][t, c])))
     assert v1 == pytest.approx(prior.log_density(d0, beta) + ping + val, rel=1e-9)
     J = jacobians(pb, d0)
     H1 = ggn.assemble(pbh, J, det1["S"], det1["u"], hz=det1["horizon"])

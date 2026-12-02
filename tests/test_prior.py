@@ -231,29 +231,6 @@ def test_student_slope_makes_a_bank_cheaper():
     assert cost[1.0] < 0.5 * cost[None]
 
 
-def test_bowl_design_rises_to_a_rim_and_enters_the_prior():
-    from bbf import mesh as M
-    from bbf.prior import Prior, bowl_design
-
-    m = M.build(0.0, 40.0, 0.0, 10.0, h=1.0)
-    x0 = float(np.median(m.vertices[:, 0])) - 15.0
-    tracks = np.column_stack([np.full(401, x0), np.linspace(m.vertices[:, 1].min() - 5, m.vertices[:, 1].max() + 5, 401)])  # along x = x0
-    X = bowl_design(m, tracks, scale=20.0)
-    assert X.shape == (m.n_vertices, 2)
-    s_true = np.abs(m.vertices[:, 0] - x0)
-    np.testing.assert_allclose(X[:, 0], 1.0)
-    np.testing.assert_allclose(X[:, 1], -np.minimum(s_true, 20.0) ** 2 / 400.0, atol=1e-3)
-    on, far = s_true < 0.3, s_true > 20.0
-    assert on.any() and far.any()
-    pr = Prior(m, 5.0, 2.0, mu_beta=np.array([16.0, 0.0]), Sigma_beta=np.diag([100.0, 100.0]), design=X)
-    beta = np.array([16.0, 8.0])
-    d = X @ beta
-    assert d[on].mean() > 15.9 and abs(d[far].mean() - 8.0) < 1e-9
-    # the bowl itself is the trend: it costs only the coefficient's prior
-    np.testing.assert_allclose(pr.log_density(d, beta), pr.log_density(X @ pr.mu_beta, pr.mu_beta) - 0.5 * 8.0**2 / 100.0)
-    assert pr.joint_precision().shape == (m.n_vertices + 2, m.n_vertices + 2)
-
-
 def test_slope_faces_switch_the_factor_per_face():
     from bbf import mesh as M
     from bbf.prior import Prior
@@ -285,3 +262,55 @@ def test_slope_faces_switch_the_factor_per_face():
         np.testing.assert_allclose(g[::7], num[::7], rtol=1e-5, atol=1e-6)
         assert plain.log_density(d, beta) > pr.log_density(d, beta) > full.log_density(d, beta)
         assert pr.at(d, beta).slope_faces is half  # carried through the reweighting
+
+
+def test_slope_mean_moves_the_student_slope_factor_to_the_surface():
+    r"""With `slope_mean` :math:`m` the heavy-tailed slope factor is that of :math:`u - m`: value and gradient equal the factor
+    composed at :math:`d - m` (and checked against the face gradients and finite differences), the Matérn part keeps
+    :math:`u`, and the curvature is reweighted at the gradients of :math:`u - m`."""
+    m = M.build(0.0, 8.0, 0.0, 7.0, h=0.5)
+    nu, s = 1.0, 0.2
+    kw = {"mu_beta": np.array([0.1, -0.05, 15.0]), "Sigma_beta": np.diag([0.01, 0.01, 4.0])}  # planar: beta reaches the slopes
+    rng = np.random.default_rng(11)
+    v = m.vertices
+    surface = 0.8 * np.sin(v[:, 0] / 2.0) + 0.3 * v[:, 1]  # what the factor measures from
+    d, beta = 15.0 + surface + 0.3 * rng.standard_normal(m.n_vertices), np.array([0.05, 0.02, 14.8])
+    base = P.Prior(m, 3.0, 2.0, **kw)  # the Matérn part alone
+    plain = P.Prior(m, 3.0, 2.0, slope=s, slope_nu=nu, **kw)
+    pr = P.Prior(m, 3.0, 2.0, slope=s, slope_nu=nu, slope_mean=surface, **kw)
+    # value: Matern on u, Student-t on the face gradients of u - m (the trend's tilt included)
+    u = d - pr.X @ beta
+    g = np.asarray(M.face_gradient(m, u - surface))
+    student = -0.5 * (nu + 2) * np.sum(np.log1p(np.sum(g**2, axis=1) / ((nu + 2) * s**2)))
+    assert pr.log_density(d, beta) == pytest.approx(base.log_density(d, beta) + student, rel=1e-12)
+    # the same by composition: the factor without a mean, at d - m, less its Matern part there
+    slope_part = plain.log_density(d - surface, beta) - base.log_density(d - surface, beta)
+    assert slope_part == pytest.approx(student, rel=1e-12)
+    gd, gb = pr.grad(d, beta)
+    sd, sb = (a - b for a, b in zip(plain.grad(d - surface, beta), base.grad(d - surface, beta)))
+    bd, bb = base.grad(d, beta)
+    np.testing.assert_allclose(gd, bd + sd, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(gb, bb + sb, rtol=1e-10, atol=1e-10)
+    # and against finite differences
+    eps = 1e-6
+    for i in range(0, m.n_vertices, 11):
+        e = np.zeros_like(d)
+        e[i] = eps
+        fd = (pr.log_density(d + e, beta) - pr.log_density(d - e, beta)) / (2 * eps)
+        assert gd[i] == pytest.approx(fd, rel=1e-5, abs=1e-6)
+    for i in range(3):
+        e = np.zeros(3)
+        e[i] = eps
+        fd = (pr.log_density(d, beta + e) - pr.log_density(d, beta - e)) / (2 * eps)
+        assert gb[i] == pytest.approx(fd, rel=1e-5, abs=1e-6)
+    # the mean matters: without it the value differs
+    assert abs(plain.log_density(d, beta) - pr.log_density(d, beta)) > 10.0
+    # reweighted at the point, the curvature is taken at the gradients of u - m: the factor without a mean at d - m
+    at = pr.at(d, beta)
+    np.testing.assert_allclose(at.slope_at, u - surface, rtol=1e-12)
+    np.testing.assert_allclose(at.Lambda.toarray(), plain.at(d - surface, beta).Lambda.toarray(), rtol=1e-12, atol=1e-12)
+    # at u = m the factor is at its minimum: no slope gradient, the Matern part's alone
+    d_m = pr.X @ beta + surface
+    g_m = base.grad(d_m, beta)[0]
+    np.testing.assert_allclose(pr.grad(d_m, beta)[0], g_m, rtol=1e-9, atol=1e-9 * np.abs(g_m).max())
+    assert pr.log_density(d_m, beta) == pytest.approx(base.log_density(d_m, beta), rel=1e-12)
