@@ -4,7 +4,7 @@ from pathlib import Path
 # one OpenMP thread: CHOLMOD's threads on these small factorizations cost ~15x their work (set before it loads)
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
-import jax  # noqa: E402
+import jax
 
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_platforms", "cpu")

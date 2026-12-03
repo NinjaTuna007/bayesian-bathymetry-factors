@@ -45,10 +45,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.tri import Triangulation
+from run_map import tracks_of
 from scipy.spatial import KDTree
 
 from bbf.io import load_depths
-from run_map import tracks_of
 
 REF_RADIUS, REF_MIN = 0.6, 3
 PLANE_RADIUS, PLANE_STEP, PLANE_MIN = 2.5, 7, 12  # planes over 5 m, on every 7th seen vertex, from at least 12 vertices

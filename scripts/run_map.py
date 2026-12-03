@@ -53,6 +53,7 @@ def cell_panel(fig, ax, mesh, ex: dict) -> None:
     origin = np.asarray(mesh.origin)
     if key.shape[1] == 1:  # ring cells: the key is the patch of the faces
         from matplotlib.tri import Triangulation
+
         from bbf.mesh import ring_patches
         patch = np.asarray(ring_patches(mesh))
         value = np.full(int(patch.max()) + 1, np.nan)

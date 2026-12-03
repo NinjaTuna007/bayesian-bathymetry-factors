@@ -19,7 +19,7 @@ import yaml
 from rosbags.highlevel import AnyReader
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt
 
 PING_TOPICS = ("/pingdsp/sonar/ping", "/sonar/ping")
 ODOM_TOPIC = "/pingdsp/odom"
@@ -41,7 +41,7 @@ def track(bag: Path, every_s: float = 1.0) -> np.ndarray:
             if t * 1e-9 - last < every_s:
                 continue
             last = t * 1e-9
-            p = reader.deserialize(raw, conn.msgtype).pose.pose.position
+            p = reader.deserialize(raw, conn.msgtype).pose.pose.position  # pyright: ignore[reportAttributeAccessIssue]  # rosbags: object
             out.append((p.x, p.y))
     return np.asarray(out)
 

@@ -25,18 +25,18 @@ from pathlib import Path
 
 import numpy as np
 import scipy.sparse as sp
+from run_map import tracks_of
 from scipy.spatial import KDTree
 from sksparse.cholmod import cho_factor
+from twin_eval import BANDS, reference_on_mesh
 
 from bbf.inference.laplace import sample_precision
 from bbf.io import load_depths
-from run_map import tracks_of
-from twin_eval import BANDS, reference_on_mesh
 
 
 def joint(H: sp.csr_matrix, S: np.ndarray, e: np.ndarray) -> float:
     """:math:`e^\top (H^{-1})_{SS}^{-1} e` for index set S of H's rows, by the Schur complement."""
-    C = np.setdiff1d(np.arange(H.shape[0]), S)
+    C = np.setdiff1d(np.arange(H.shape[0]), S)  # pyright: ignore[reportOptionalSubscript]  # stub: shape None
     HSS = H[S][:, S]
     b = H[C][:, S] @ e
     f = cho_factor(sp.csc_matrix(H[C][:, C]))

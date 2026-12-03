@@ -16,15 +16,15 @@ from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-from matplotlib.colors import ListedColormap  # noqa: E402
-from matplotlib.tri import Triangulation  # noqa: E402
-from scipy.spatial import KDTree  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.colors import ListedColormap
+from matplotlib.tri import Triangulation
+from run_map import reach_of, tracks_of
+from scipy.spatial import KDTree
 
-from bbf import mesh as M  # noqa: E402
-from bbf.io import load_depths  # noqa: E402
-from run_map import reach_of, tracks_of  # noqa: E402
+from bbf import mesh as M
+from bbf.io import load_depths
 
 FADE = 0.4  # blend of the faded (unseen) ground with white
 
@@ -76,16 +76,16 @@ def main():
     cols = [("truth", dt), ("start", d0)] + fits
     fig, axs = plt.subplots(2, len(cols), figsize=(6 * len(cols), 10), sharex=True, sharey=True, constrained_layout=True)
     for j, (k, z) in enumerate(cols):
-        kw = dict(vmin=lim[0], vmax=lim[1], shading="gouraud", rasterized=True)
+        kw = {"vmin": lim[0], "vmax": lim[1], "shading": "gouraud", "rasterized": True}
         axs[0, j].tripcolor(tris(in_reach), z, cmap=faded("viridis_r"), **kw)
         im = axs[0, j].tripcolor(tris(in_reach & f_seen), z, cmap="viridis_r", **kw)
         axs[0, j].set_title(f"{k}: depth below z_ref")
-        kw = dict(vmin=0, vmax=smax, rasterized=True)
+        kw = {"vmin": 0, "vmax": smax, "rasterized": True}
         axs[1, j].tripcolor(tris(in_reach), facecolors=slope[k], cmap=faded("magma"), **kw)
         im2 = axs[1, j].tripcolor(tris(in_reach & f_seen), facecolors=slope[k], cmap="magma", **kw)
         axs[1, j].set_title(f"{k}: slope, angle of the normal from vertical")
-    fig.colorbar(im, ax=axs[0], label="depth (m)", shrink=0.8)
-    fig.colorbar(im2, ax=axs[1], label="slope (deg)", shrink=0.8)
+    fig.colorbar(im, ax=axs[0], label="depth (m)", shrink=0.8)  # pyright: ignore[reportPossiblyUnbound]  # cols is never empty
+    fig.colorbar(im2, ax=axs[1], label="slope (deg)", shrink=0.8)  # pyright: ignore[reportPossiblyUnbound]
     for ax in axs.ravel():
         for p in tr:
             ax.plot(p[:, 0] - o[0], p[:, 1] - o[1], color="w", lw=0.4)

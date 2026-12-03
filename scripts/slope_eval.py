@@ -38,15 +38,14 @@ from pathlib import Path
 
 import numpy as np
 import scipy.sparse as sp
+from run_map import tracks_of
 from scipy.spatial import KDTree
-
-from bbf import mesh as M
-from bbf.mesh.lattice import ROW
 from sksparse.cholmod import cho_factor
 
+from bbf import mesh as M
 from bbf.inference.laplace import sample_precision
 from bbf.io import load_depths
-from run_map import tracks_of
+from bbf.mesh.lattice import ROW
 
 BANDS = ((0, 5), (5, 10), (10, 20), (20, 30), (30, 40), (40, 50))
 MIN_POINTS, MIN_SPREAD, TRIM = 12, 0.1, 3.0  # spread: sd along the narrow axis over W (triangle windows)
@@ -79,15 +78,15 @@ def window_fit(q: np.ndarray, d: np.ndarray, key: np.ndarray, W: float):
         r = z - np.einsum("ma,ma->m", x, g[idx])
         s2 = np.bincount(idx, r**2 * use, minlength=k) / np.maximum(n - 3, 1)
         use = use & ok[idx] & (np.abs(r) <= TRIM * np.sqrt(s2[idx]) + 1e-3)
-    w = np.where(use[:, None], np.einsum("mab,mb->ma", Si[idx], x), 0.0)
-    return keys, mq, g, Si, s2, n, ok, np.nan_to_num(w), idx
+    w = np.where(use[:, None], np.einsum("mab,mb->ma", Si[idx], x), 0.0)  # pyright: ignore[reportPossiblyUnbound]  # the loop runs twice
+    return keys, mq, g, Si, s2, n, ok, np.nan_to_num(w), idx  # pyright: ignore[reportPossiblyUnbound]
 
 
 def triangle_windows(mesh, q: np.ndarray, W: float) -> np.ndarray:
     r"""Window key (m,) of local points q: the equilateral triangle of side `W` (a multiple of the mesh side) on the
     mesh lattice that holds the mesh triangle under the point; such a window is a union of whole mesh triangles.
     Points off the mesh get -1. Keys are non-negative otherwise, so key * 16 + pass is unique."""
-    m = int(round(W / mesh.h))
+    m = round(W / mesh.h)
     tri, _, inside = (np.asarray(a) for a in M.locate(mesh, q))
     c = np.asarray(mesh.vertices)[np.asarray(mesh.triangles)[tri]].mean(axis=1)  # centroid of the mesh triangle
     b = (c[:, 1] - mesh.y0) / (ROW * mesh.h)  # skew lattice coordinates, as in `bbf.mesh.locate`
@@ -223,14 +222,14 @@ def main():
     q = np.asarray(mesh.to_local(xyz[:, :2]))
     dref = mesh.z_ref - xyz[:, 2]
     near = KDTree(np.concatenate(tracks)).query(xyz[:, :2], distance_upper_bound=args.max_dist + 10)[0] < np.inf
-    q, dref, pas, xw = q[near], dref[near], pas[near], xyz[near, :2]
+    q, dref, pas = q[near], dref[near], pas[near]
     print(f"{args.reference}: {near.sum()} points within {args.max_dist + 10:g} m of the tracks")
 
     for W in args.windows:
         key = triangle_windows(mesh, q, W)
         on = key >= 0
         q, dref, pas, key = q[on], dref[on], pas[on], key[on]
-        keys, mq, g, Si, s2, n, ok, w, idx = window_fit(q, dref, key, W)
+        keys, mq, g, Si, s2, n, ok, _, idx = window_fit(q, dref, key, W)
         R = s2[:, None, None] * Si
         G = face_mean_operator(mesh, q, idx, len(keys))
         at = mq + np.asarray(mesh.origin)
@@ -242,7 +241,7 @@ def main():
 
         # the 3DSS's own consistency between passes
         pk = key * 16 + pas
-        kp, mqp, gp, Sip, s2p, npp, okp, _, _ = window_fit(q, dref, pk, W)
+        kp, _, gp, Sip, s2p, _, okp, _, _ = window_fit(q, dref, pk, W)
         win = kp // 16
         rows = []
         for a in range(int(pas.max()) + 1):
@@ -273,7 +272,7 @@ def main():
             seen_f = path.with_name(f"{path.stem}_seen.npz")
             if seen_f.exists():
                 seen_v = np.load(seen_f)["count"] > 0
-                tri, bary, inside = (np.asarray(a) for a in M.locate(mesh, q))
+                tri, _, inside = (np.asarray(a) for a in M.locate(mesh, q))
                 pt_seen = seen_v[np.asarray(mesh.triangles)[tri]].all(axis=1) & inside
                 seen = np.bincount(idx, pt_seen, minlength=len(keys)) / np.maximum(np.bincount(idx, minlength=len(keys)), 1) >= 0.5
             else:
@@ -310,12 +309,13 @@ def main():
                     line += (f" {np.nanmedian(ne):8.3g}, {np.nanmean(ne < CHI2_2):4.0%} | {np.nanmedian(na):8.3g}, "
                              f"{np.nanmean(na < CHI2_1):4.0%}  | {np.median(sd):.2f} | {rms_e:5.1f} +- {rms_s:4.2f} | "
                              f"across NEES mean {np.nanmean(na):.3g}")
-                if args.joint and C is not None:
-                    W_ = np.flatnonzero(m)
-                    rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
-                    rv = np.einsum("ka,kab,kb->k", ac, R[m], ac)
-                    q = joint_across(path, rows, ea, rv, mesh.n_vertices)
-                    line += f" | joint across NEES / k {q / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
+                    if args.joint:
+                        W_ = np.flatnonzero(m)
+                        rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
+                        rv = np.einsum("ka,kab,kb->k", ac, R[m], ac)
+                        nj = joint_across(path, rows, ea, rv, mesh.n_vertices)  # pyright: ignore[reportArgumentType]  # stub: tocsr may give an array
+                        assert nj is not None  # C, hence the run's <stem>_H.npz, exists
+                        line += f" | joint across NEES / k {nj / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
                 print(line)
 
 

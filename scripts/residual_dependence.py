@@ -24,18 +24,18 @@ import jax
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-from infer import load_passes  # noqa: E402
-from scipy.ndimage import uniform_filter  # noqa: E402
-from scipy.special import polygamma  # noqa: E402
-from theta_io import theta_from  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+from infer import load_passes
+from scipy.ndimage import uniform_filter
+from scipy.special import polygamma
+from theta_io import theta_from
 
-from bbf.inference.multiscale import coarsen_pass  # noqa: E402
-from bbf.inference.objective import Problem, render  # noqa: E402
-from bbf.io import load_depths  # noqa: E402
-from bbf.ping import u_grid  # noqa: E402
-from bbf.ping.factor import background, bin_ranges, log_gain  # noqa: E402
+from bbf.inference.multiscale import coarsen_pass
+from bbf.inference.objective import Problem, render
+from bbf.io import load_depths
+from bbf.ping import u_grid
+from bbf.ping.factor import background, bin_ranges, log_gain
 
 jax.config.update("jax_enable_x64", True)
 LAGS = (1, 2, 5, 10, 20)
@@ -82,7 +82,7 @@ def main():
                                  power=None if ps.power is None else ps.power[a:b])
         lk = zt[f"{pi}/log_kappa"][a:b]
         cp = coarsen_pass(ps, args.level)
-        pb = Problem(mesh=mesh, prior=None, theta=th, poses=[cp.local_poses(mesh.origin)], y=[cp.y],
+        pb = Problem(mesh=mesh, prior=None, theta=th,  # pyright: ignore[reportArgumentType]  # rendering needs no prior poses=[cp.local_poses(mesh.origin)], y=[cp.y],
                      labels=[np.zeros((cp.n_pings, 2, cp.n_bins // th.block), bool)],
                      u=u_grid(cp.n_bins, cp.dr, du=max(0.005, cp.dr / 3)), dr=cp.dr, chunk=32)
         r = np.asarray(bin_ranges(cp.n_bins, cp.dr))
@@ -115,9 +115,9 @@ def main():
                 for k in LAGS:
                     lr[k].append(acf(e, mm, 1, k))
                     lp[k].append(acf(e, mm, 0, k))
-                nr = max(1, int(round(5.0 / dr)))
-                num = uniform_filter(np.where(mm, e, 0.0), size=(10, nr))
-                den = uniform_filter(mm.astype(float), size=(10, nr))
+                nr = max(1, round(5.0 / dr))
+                num = uniform_filter(np.where(mm, e, 0.0), size=(10, nr))  # pyright: ignore[reportArgumentType]  # stub: size is int only
+                den = uniform_filter(mm.astype(float), size=(10, nr))  # pyright: ignore[reportArgumentType]
                 sm = np.where(den > 0.5, num / np.maximum(den, 1e-9), np.nan)
                 keep.append(sm[mm & np.isfinite(sm)])
             v = np.concatenate(var)

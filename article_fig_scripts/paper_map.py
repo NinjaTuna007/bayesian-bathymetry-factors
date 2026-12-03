@@ -70,7 +70,7 @@ def main():
     lim = np.nanpercentile(np.concatenate([ref[np.isfinite(ref)], d[near & seen]]), [1, 99])
     fig, axs = plt.subplots(1, 3, figsize=(args.width, args.width * 0.36), sharex=True, sharey=True,
                             constrained_layout=True)
-    kw = dict(cmap="viridis_r", vmin=lim[0], vmax=lim[1], shading="gouraud", rasterized=True)
+    kw = {"cmap": "viridis_r", "vmin": lim[0], "vmax": lim[1], "shading": "gouraud", "rasterized": True}
     fin = np.isfinite(ref)
     im = axs[0].tripcolor(mesh_tri(fin), np.nan_to_num(ref), **kw)
     axs[0].set_title("(a) 3DSS reference", fontsize=8)
@@ -82,7 +82,7 @@ def main():
     cb.set_label("depth below sonar (m)", fontsize=7)
     cb.ax.tick_params(labelsize=6)
     sd = ex["sd_d"]
-    kw2 = dict(cmap="magma", norm=LogNorm(vmin=0.03, vmax=10), shading="gouraud", rasterized=True)
+    kw2 = {"cmap": "magma", "norm": LogNorm(vmin=0.03, vmax=10), "shading": "gouraud", "rasterized": True}
     if args.outside_alpha > 0:
         axs[2].tripcolor(mesh_tri(near), np.clip(sd, 0.02, None), **faded(kw2))
     im2 = axs[2].tripcolor(mesh_tri(onref), np.clip(sd, 0.02, None), **kw2)

@@ -55,7 +55,7 @@ def test_flat_seabed_first_return_and_closed_form(m, th, render):
         ground = np.sqrt(r_b[sel] ** 2 - D**2)
         P = jnp.column_stack([ground, np.zeros_like(ground), np.full_like(ground, SONAR_Z - D)])
         P = P.at[:, 0].multiply(-1.0 if side == PORT else 1.0)
-        a, _ = jax.jit(lambda P, side=side: G.echo(th, LEVEL, side, P, jnp.tile(jnp.array([0.0, 0, 1]), (len(ground), 1))))(P)
+        a, _ = jax.jit(lambda P, side=side: G.echo(th, LEVEL, side, P, jnp.tile(jnp.array([0.0, 0, 1]), (P.shape[0], 1))))(P)
         np.testing.assert_allclose(S[sel], np.asarray(a) * r_b[sel] / ground, rtol=0.01)
 
 

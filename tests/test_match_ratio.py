@@ -1,4 +1,5 @@
 import dataclasses
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -384,7 +385,7 @@ def _brute_assign(fp, times, ys, uses, key_of, gap, min_visits, min_bins=1):
     for k, rs in recs.items():
         rs.sort(key=lambda r: (r[0], r[1]))
         visits, cur = [], [rs[0]]
-        for prev, r in zip(rs[:-1], rs[1:]):
+        for prev, r in itertools.pairwise(rs):
             if r[0] != prev[0] or r[1] - prev[1] > gap:
                 visits.append(cur)
                 cur = []
@@ -514,7 +515,7 @@ def test_padded_ratio_match_equals_the_plain_one():
     base, g = jax.value_and_grad(lambda I: log_ratio_match(I, a))(Ib)
     for caps in ((5, 2), (9, 4), (40, 30)):
         aux = padded(a, *caps)
-        val, gp = jax.value_and_grad(lambda I: log_ratio_match_padded(I, aux, caps[0], caps[0] + caps[1]))(Ib)
+        val, gp = jax.value_and_grad(lambda I, aux=aux, caps=caps: log_ratio_match_padded(I, aux, caps[0], caps[0] + caps[1]))(Ib)
         assert float(val) == pytest.approx(float(base), rel=1e-12)
         for x, y in zip(g, gp):
             np.testing.assert_allclose(np.asarray(y), np.asarray(x), rtol=1e-10, atol=1e-14)
