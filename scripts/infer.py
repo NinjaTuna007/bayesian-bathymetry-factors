@@ -2,7 +2,7 @@
 r"""Bathymetry from side-scan sonar: the depths of passes written by `scripts/legs.py` (or a twin of them).
 
 Usage: python scripts/infer.py PASSES.npz [--out runs/<name>.npz] [--hold-out N] [--beam-response FILE.npz]
-       [--hold-shape L --hold-eps PORT STBD] [--save-precision] [--levels K:ROUNDS:STEPS ...] [--temper TAU ...]
+       [--hold-shape L --hold-eps PORT STBD] [--save-precision] [--levels K:ROUNDS:STEPS ...] [--temper TAU ...] [--gtsam]
 
 1. Mesh over the passes (h = 1 m, 10 m buffer); :math:`z_\mathrm{ref}` = median sonar height. The passes
    stay where the navigation has them.
@@ -29,6 +29,9 @@ shape and spike rates are known, `--hold-shape` and `--hold-eps` hold them; on r
 `--hold-out N` leaves every N-th ping out of the fit, to score. `--save-precision` also writes the
 Laplace precision and the seen vertices the scoring scripts read (`scripts/twin_eval.py`,
 `scripts/slope_eval.py`, `scripts/joint_nees.py`).
+
+`--gtsam` runs the Gauss--Newton steps and the Laplace step on a GTSAM factor graph (`bbf_gtsam`): the same
+steps, and exact marginals in place of the Monte Carlo estimate.
 
 Uses only the intensities and the navigation; the 3DSS bathymetry is never read.
 """
@@ -146,6 +149,8 @@ def main():
                     help="spike rate of a level's bins per side, held (with --hold-shape); default: the prototype's per bin, coarsened")
     ap.add_argument("--save-precision", action="store_true",
                     help="also write the Laplace precision (<out>_H.npz) and the seen vertices (<out>_seen.npz)")
+    ap.add_argument("--gtsam", action="store_true",
+                    help="run the Gauss-Newton and Laplace steps on a GTSAM factor graph (bbf_gtsam)")
     args = ap.parse_args()
     chunk = 32 if jax.default_backend() == "cpu" else 256
     log(f"JAX on {jax.default_backend()}, {chunk} pings per batch")
@@ -185,6 +190,12 @@ def main():
     # coarse to fine
     out, shape, eps = None, None, None
     ratio = RatioMatch(model_sd=args.model_sd, cells="ring", per_step=True, min_bins=args.min_visit_bins)
+    drivers = {}
+    if args.gtsam:  # imported only here: gtsam is an optional dependency
+        from bbf_gtsam.gauss_newton import gauss_newton as gtsam_gauss_newton
+        from bbf_gtsam.laplace import laplace as gtsam_laplace
+        drivers = {"gn": gtsam_gauss_newton, "lap": gtsam_laplace}
+        log("driver: GTSAM (bbf_gtsam)")
     log(f"match: ratio ({ratio.describe(mesh)}, model error sd {args.model_sd})")
     state = {"hold_out": args.hold_out, "model_sd": args.model_sd}
     for li, (k, rounds, inner) in enumerate(levels):
@@ -203,7 +214,8 @@ def main():
                     horizon=Horizon(), mode_grid=MODE_GRID, temper=args.temper, kappa_std=args.kappa_std or None,
                     far_edge=True, far_extent=args.far_extent, ratio=ratio, coarse=args.coarse,
                     slope_seen=not args.slope_everywhere, slope_coarse=args.slope_coarse or None,
-                    onset_after=args.onset_after, laplace_samples=100 if li == len(levels) - 1 else 0, log=log)
+                    onset_after=args.onset_after, laplace_samples=100 if li == len(levels) - 1 else 0, log=log,
+                    **drivers)
         d, beta = out["d"], out["beta"]
         to = out["theta"]
         theta = dataclasses.replace(theta, eta=np.asarray(to.eta) * k, zeta=np.asarray(to.zeta) * k, ell=to.ell,
