@@ -84,8 +84,8 @@ def main():
         axs[1, j].tripcolor(tris(in_reach), facecolors=slope[k], cmap=faded("magma"), **kw)
         im2 = axs[1, j].tripcolor(tris(in_reach & f_seen), facecolors=slope[k], cmap="magma", **kw)
         axs[1, j].set_title(f"{k}: slope, angle of the normal from vertical")
-    fig.colorbar(im, ax=axs[0], label="depth (m)", shrink=0.8)  # pyright: ignore[reportPossiblyUnbound]  # cols is never empty
-    fig.colorbar(im2, ax=axs[1], label="slope (deg)", shrink=0.8)  # pyright: ignore[reportPossiblyUnbound]
+    fig.colorbar(im, ax=axs[0], label="depth (m)", shrink=0.8)
+    fig.colorbar(im2, ax=axs[1], label="slope (deg)", shrink=0.8)
     for ax in axs.ravel():
         for p in tr:
             ax.plot(p[:, 0] - o[0], p[:, 1] - o[1], color="w", lw=0.4)

@@ -41,7 +41,7 @@ def track(bag: Path, every_s: float = 1.0) -> np.ndarray:
             if t * 1e-9 - last < every_s:
                 continue
             last = t * 1e-9
-            p = reader.deserialize(raw, conn.msgtype).pose.pose.position  # pyright: ignore[reportAttributeAccessIssue]  # rosbags: object
+            p = reader.deserialize(raw, conn.msgtype).pose.pose.position
             out.append((p.x, p.y))
     return np.asarray(out)
 

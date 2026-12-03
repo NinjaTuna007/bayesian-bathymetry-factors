@@ -36,7 +36,7 @@ from bbf.io import load_depths
 
 def joint(H: sp.csr_matrix, S: np.ndarray, e: np.ndarray) -> float:
     """:math:`e^\top (H^{-1})_{SS}^{-1} e` for index set S of H's rows, by the Schur complement."""
-    C = np.setdiff1d(np.arange(H.shape[0]), S)  # pyright: ignore[reportOptionalSubscript]  # stub: shape None
+    C = np.setdiff1d(np.arange(H.shape[0]), S)
     HSS = H[S][:, S]
     b = H[C][:, S] @ e
     f = cho_factor(sp.csc_matrix(H[C][:, C]))

@@ -14,7 +14,6 @@ import argparse
 import os
 import time
 from pathlib import Path
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -44,7 +43,7 @@ def bathymetry(bag: Path, topics=BATHY_TOPICS):
         topic = next(t for t in topics if t in have)
         conns = [c for c in reader.connections if c.topic == topic]
         for conn, _, raw in reader.messages(connections=conns):
-            m: Any = reader.deserialize(raw, conn.msgtype)  # a sensor_msgs/PointCloud2; rosbags types it as object
+            m = reader.deserialize(raw, conn.msgtype)
             c = pointcloud(m)
             yield m.header.stamp.sec * 1_000_000_000 + m.header.stamp.nanosec, \
                 np.column_stack([c[f] for f in "xyz"]).astype(float)
@@ -83,7 +82,7 @@ def main():
             k += 1
         print(f"{name}: {k} of {len(row)} pings matched, {time.time() - t0:.0f} s", flush=True)
     xyz = np.concatenate(xyz)
-    np.savez(args.out, xyz=xyz, **{"pass": np.concatenate(pas)}, ping=np.concatenate(png), names=np.array(names))  # pyright: ignore[reportArgumentType]  # stub: **kw vs allow_pickle
+    np.savez(args.out, xyz=xyz, **{"pass": np.concatenate(pas)}, ping=np.concatenate(png), names=np.array(names))
     print(f"wrote {args.out}: {len(xyz)} points")
 
 

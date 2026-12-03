@@ -78,8 +78,8 @@ def window_fit(q: np.ndarray, d: np.ndarray, key: np.ndarray, W: float):
         r = z - np.einsum("ma,ma->m", x, g[idx])
         s2 = np.bincount(idx, r**2 * use, minlength=k) / np.maximum(n - 3, 1)
         use = use & ok[idx] & (np.abs(r) <= TRIM * np.sqrt(s2[idx]) + 1e-3)
-    w = np.where(use[:, None], np.einsum("mab,mb->ma", Si[idx], x), 0.0)  # pyright: ignore[reportPossiblyUnbound]  # the loop runs twice
-    return keys, mq, g, Si, s2, n, ok, np.nan_to_num(w), idx  # pyright: ignore[reportPossiblyUnbound]
+    w = np.where(use[:, None], np.einsum("mab,mb->ma", Si[idx], x), 0.0)
+    return keys, mq, g, Si, s2, n, ok, np.nan_to_num(w), idx
 
 
 def triangle_windows(mesh, q: np.ndarray, W: float) -> np.ndarray:
@@ -309,13 +309,12 @@ def main():
                     line += (f" {np.nanmedian(ne):8.3g}, {np.nanmean(ne < CHI2_2):4.0%} | {np.nanmedian(na):8.3g}, "
                              f"{np.nanmean(na < CHI2_1):4.0%}  | {np.median(sd):.2f} | {rms_e:5.1f} +- {rms_s:4.2f} | "
                              f"across NEES mean {np.nanmean(na):.3g}")
-                    if args.joint:
-                        W_ = np.flatnonzero(m)
-                        rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
-                        rv = np.einsum("ka,kab,kb->k", ac, R[m], ac)
-                        nj = joint_across(path, rows, ea, rv, mesh.n_vertices)  # pyright: ignore[reportArgumentType]  # stub: tocsr may give an array
-                        assert nj is not None  # C, hence the run's <stem>_H.npz, exists
-                        line += f" | joint across NEES / k {nj / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
+                if args.joint and C is not None:
+                    W_ = np.flatnonzero(m)
+                    rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
+                    rv = np.einsum("ka,kab,kb->k", ac, R[m], ac)
+                    q = joint_across(path, rows, ea, rv, mesh.n_vertices)
+                    line += f" | joint across NEES / k {q / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
                 print(line)
 
 
