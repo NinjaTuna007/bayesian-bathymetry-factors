@@ -3,21 +3,37 @@
 A plain module, not conftest: `from conftest import` would pick Ola's tests/conftest.py when both
 test folders run in one pytest.
 """
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import gtsam
 import jax.numpy as jnp
 import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 from bbf import mesh as M
 from bbf import ping as P
-from bbf.ping import first_return
+from bbf import prior as PR
+from bbf.inference import objective as O
+from bbf.inference.gauss_newton import coarse_basis
+from bbf.inference.loop import ratio_from_render, scored_faces, with_ratio
+from bbf.match.ratio import RatioMatch
+from bbf.ping import first_return, horizon
 
 DEPTH, SONAR_Z = 20.0, -5.0  # seabed depth (m) and sonar height (m, z up) of the scenes
 N_BINS, DR = 400, 0.1  # range bins per side and their width (m)
 
-Ordering = Callable[..., gtsam.Ordering]  # the `ordering` fixture: (n, field, beta_key, u_keys) -> key ordering in Ola's layout
+Ordering = Callable[..., gtsam.Ordering]  # the `ordering` fixture: (n, beta_key, u_keys) -> key ordering in Ola's layout
+
+# twin3slopec's settings (scripts/infer.py): Student-t slope factor, model error on the ping factor and the
+# ratio match, roughness, ring cells with at least 3 bins a visit, reassigned every step, a coarse 8 m step
+SLOPE, SLOPE_NU, SLOPE_COARSE = 0.4, 1.0, 8.0
+PING_MODEL_SD, ROUGHNESS = 0.5, 0.1
+SLOPEC_RATIO = RatioMatch(model_sd=0.5, cells="ring", per_step=True, min_bins=3)
+COARSE = (8.0, 4.0)  # a ladder of coarse spacings (m), as `--coarse` takes them, fitting the 60 x 16 m scene
+TEMPER = 0.3
 
 
 def straight_pass(x0: float, n: int = 4) -> np.ndarray:
@@ -65,3 +81,44 @@ def two_pass_scene(seed: int = 0) -> TwoPassScene:
     r0 = [np.array([[float(first_return.nearest(m, jnp.asarray(d_true), jnp.asarray(x), c, u_fr, first_return.TAU)[0])
                      for c in (0, 1)] for x in pp]) + 0.05 * rng.standard_normal((len(pp), 2)) for pp in poses]
     return TwoPassScene(m, d_true, th, u, poses, ys, labels, r0, d_true + 0.3 * np.sin(v[:, 0] / 5))
+
+
+def ping_times(scene: TwoPassScene) -> list[np.ndarray]:
+    """Per pass (n,): ping times 0.1 s apart, the passes 100 s apart (so each pass is its own visit)."""
+    return [np.arange(len(p)) * 0.1 + 100.0 * i for i, p in enumerate(scene.poses)]
+
+
+def quiet(_: str) -> None:
+    """A log that drops every line."""
+
+
+def slope_mean(prior: PR.Prior, d: np.ndarray, beta: np.ndarray, spacing: float) -> np.ndarray:
+    """The coarse surface `bbf.inference.loop.infer` fits to the depths (less the trend) at a round's start (`slope_coarse`)."""
+    Pc = coarse_basis(prior.mesh, spacing)
+    uc = np.asarray(d, float) - prior.X @ np.asarray(beta, float)
+    c = spla.spsolve(sp.csc_matrix(Pc.T @ Pc + 1e-6 * sp.identity(Pc.get_shape()[1])), Pc.T @ uc)
+    return np.asarray(Pc @ c)
+
+
+def slopec_problem(scene: TwoPassScene, ratio: bool = True) -> O.Problem:
+    """The two-pass scene with twin3slopec's model, set up at the start d0 as one round of `loop.infer` sets it up:
+    the slope factor on the scored faces about the coarse surface, the first-return and horizon factors and, with
+    `ratio`, the ring cells."""
+    sc = scene
+    beta = np.array([DEPTH])
+    th = dataclasses.replace(sc.theta, model_sd=PING_MODEL_SD, roughness=ROUGHNESS)
+    prior = PR.Prior(sc.mesh, 5.0, 2.0, mu_beta=beta, Sigma_beta=np.array([[25.0]]), slope=SLOPE, slope_nu=SLOPE_NU)
+    blocks = horizon.scored_blocks(sc.labels, None, None, th.block * DR)
+    pb = O.Problem(mesh=sc.mesh, prior=prior, theta=th, poses=sc.poses, y=sc.y, labels=sc.labels, u=sc.u, dr=DR,
+                   chunk=4, temper=TEMPER, first_return=first_return.FirstReturn(sc.r0),
+                   horizon=horizon.Horizon(use=blocks))
+    faces = scored_faces(pb, sc.d0, batch=32)
+    prior = dataclasses.replace(prior, slope_faces=faces, slope_mean=slope_mean(prior, sc.d0, beta, SLOPE_COARSE))
+    pb = dataclasses.replace(pb, prior=prior)
+    return with_ratio(pb, sc.d0, ping_times(sc), SLOPEC_RATIO, log=quiet) if ratio else pb
+
+
+def slopec_reassign(scene: TwoPassScene) -> Callable[[O.Problem, np.ndarray, list[np.ndarray], list[np.ndarray]], O.Problem]:
+    """Ola's per-step reassignment (`loop.ratio_from_render`) of the slopec ring cells for the scene's ping times."""
+    times = ping_times(scene)
+    return lambda pb, d, S, fp: ratio_from_render(pb, S, fp, times, SLOPEC_RATIO)

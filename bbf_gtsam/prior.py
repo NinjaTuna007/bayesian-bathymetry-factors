@@ -9,10 +9,10 @@ Ola's prior on the vertex depths is
     \Lambda = \tau^2 K C^{-1} K \;(\alpha = 2), \quad \tau^2 K C^{-1} K C^{-1} K \;(\alpha = 3),
 
 with :math:`K = \kappa^2 C + S` sparse and :math:`C` diagonal (`bbf.prior.spde`). The SPDE gives a
-sparse square root :math:`\Lambda = R^\top R` without a factorisation:
+sparse square root :math:`\Lambda = R^\top R` without a factorization:
 
 * :math:`\alpha = 2`: :math:`R = \tau C^{-1/2} K`, one row per vertex on the vertex and its six
-  neighbours;
+  neighbors;
 * :math:`\alpha = 3`: with :math:`B = C^{-1/2} K` and
   :math:`C^{-1/2} K C^{-1/2} = \sum_e D_e K_e D_e` over triangles (:math:`K_e` the element matrix,
   :math:`D_e` the global :math:`C^{-1/2}` at its vertices), each triangle gives three rows
@@ -20,16 +20,17 @@ sparse square root :math:`\Lambda = R^\top R` without a factorisation:
 
 Each group of rows becomes one linear `gtsam.CustomFactor` on the depth keys its rows touch and,
 with a trend, the trend key: residual :math:`R_g (d - X\beta)`, unit noise. The sum of their
-errors is :math:`\tfrac12 (d - X\beta)^\top \Lambda (d - X\beta)`, and their linearisation has
+errors is :math:`\tfrac12 (d - X\beta)^\top \Lambda (d - X\beta)`, and their linearization has
 Hessian :math:`\Lambda` exactly. The trend's own prior is a `PriorFactorVector`. See
 `docs/GTSAM-PORT.md` for why this split and not one factor with :math:`\Lambda = L L^\top`.
 
 With Ola's slope factor (`Prior.slope`), each face :math:`f` adds a `SlopeFactor` on its three depths
 (and the trend): two rows :math:`\sqrt{w_f}\, G_f`, :math:`G_f` the face's gradient operator, with
-residual :math:`\sqrt{w_f}\, G_f u`, :math:`u = d - X\beta`. Gaussian (`slope_nu` None):
+residual :math:`\sqrt{w_f}\, G_f (u - m)`, :math:`u = d - X\beta` and :math:`m` Ola's `Prior.slope_mean` (the
+coarse surface the Student-t factor measures from; 0 without it or for the Gaussian). Gaussian (`slope_nu` None):
 :math:`w_f = 1/s^2`, a linear factor with error equal to its :math:`-\log p`. Student-t: :math:`w_f`
 is taken at the point the factor is evaluated at and held fixed in its Jacobian, so the
-linearisation is Ola's reweighted curvature `Prior.at(d, beta)` and :math:`-A^\top r` his exact
+linearization is Ola's reweighted curvature `Prior.at(d, beta)` and :math:`-A^\top r` his exact
 gradient; :math:`\tfrac12\lVert r \rVert^2` is then not :math:`-\log p`, and the line search stays on
 `objective.value`.
 """
@@ -40,11 +41,9 @@ import gtsam
 import numpy as np
 import scipy.sparse as sp
 
-from bbf.match.reflectivity import Reflectivity
 from bbf.mesh import Mesh
 from bbf.prior.spde import Prior, mass, operator, slope_weight, stiffness, tau2
-
-from bbf_gtsam.keys import B, D, R
+from bbf_gtsam.keys import B, D
 
 EDGE_RTOL = 1e-9  # relative: Ola's lattice is equilateral to rounding; anything more is another mesh
 
@@ -121,8 +120,8 @@ def spde_factors(Rm: sp.csr_matrix,
                  mean: np.ndarray | None = None) -> list[gtsam.CustomFactor]:
     r"""One linear factor per row group: residual :math:`R_g (x - X\beta - \mu)`, or :math:`R_g (x - \mu)` without a trend.
 
-    key(i): the key of vertex i's scalar (depth or log reflectivity); X (n, p) and beta_key: the trend;
-    mean (n,): a known prior mean :math:`\mu` (default zero), e.g. `Reflectivity.mean`.
+    key(i): the key of vertex i's depth; X (n, p) and beta_key: the trend; mean (n,): a known prior mean :math:`\mu`
+    (default zero).
     """
     out = []
     for g in groups:
@@ -144,6 +143,8 @@ class SlopeFactor:
     r"""Builds the CustomFactor of Ola's slope prior on one face: rows :math:`\sqrt{w_f} G_f` on its depths and the trend.
 
     face_mask: the face's entry of Ola's `Prior.face_mask` (1 on, 0 off), which multiplies its weight as it does his.
+    The gradient is that of :math:`u - m` on the face, :math:`m` Ola's `Prior.slope_mean` (held, so it moves the
+    residual and not the rows); the Gaussian factor (`slope_nu` None) takes no mean, as Ola's.
     """
 
     def __init__(self,
@@ -152,23 +153,28 @@ class SlopeFactor:
                  key: Callable[[int], int] = D,
                  beta_key: int = B(0),
                  face_mask: float = 1.0) -> None:
+        if prior.slope is None:
+            raise ValueError("the prior has no slope factor (Prior.slope is None)")
         Gx, Gy = prior.grad_rows  # Ola's face gradient operators, (m, n) each
-        self.prior, self.face_mask = prior, face_mask
+        self.face_mask = face_mask
+        self.slope, self.nu = float(prior.slope), prior.slope_nu
         self.verts = np.asarray(prior.mesh.triangles[face])
         self.G = np.vstack([Gx[face, self.verts].toarray(), Gy[face, self.verts].toarray()])  # (2, 3)
         self.X = prior.X[self.verts]  # (3, p)
+        held = prior.slope_mean is not None and prior.slope_nu is not None  # Ola's Gaussian factor ignores it
+        self.mean = np.asarray(prior.slope_mean, float)[self.verts] if held else np.zeros(3)
         self.keys = [key(int(v)) for v in self.verts] + [beta_key]
 
     def weight(self, grad_u: np.ndarray) -> float:
         """:math:`w_f`: :math:`1/s^2` for the Gaussian factor, Ola's IRLS weight at this gradient for the Student-t; times `face_mask`."""
-        if self.prior.slope_nu is None:
-            return self.face_mask / self.prior.slope**2
-        return self.face_mask * float(slope_weight(grad_u @ grad_u, self.prior.slope_nu, self.prior.slope))
+        if self.nu is None:
+            return self.face_mask / self.slope**2
+        return self.face_mask * float(slope_weight(grad_u @ grad_u, self.nu, self.slope))
 
     def error(self, this: gtsam.CustomFactor, values: gtsam.Values, H: list[np.ndarray] | None) -> np.ndarray:
         d = np.array([values.atVector(k)[0] for k in self.keys[:3]])
         beta = values.atVector(self.keys[3])
-        grad_u = self.G @ (d - self.X @ beta)
+        grad_u = self.G @ (d - self.X @ beta - self.mean)
         sw = np.sqrt(self.weight(grad_u))
         if H is not None:  # w held fixed: the IRLS curvature of `Prior.at`, not the Student-t's own Hessian
             for i in range(3):
@@ -195,15 +201,6 @@ def prior_graph(prior: Prior, key: Callable[[int], int] = D, beta_key: int = B(0
     g.add(gtsam.PriorFactorVector(beta_key,
                                   np.atleast_1d(prior.mu_beta).astype(float),
                                   gtsam.noiseModel.Gaussian.Covariance(cov)))
-    return g
-
-
-def reflectivity_graph(refl: Reflectivity, key: Callable[[int], int] = R) -> gtsam.NonlinearFactorGraph:
-    r"""Factors of :math:`\log p(\xi)` for Ola's `bbf.match.Reflectivity` (alpha 2, no trend)."""
-    Rm, groups = spde_sqrt(refl.mesh, refl.rho, refl.sigma, 2)
-    g = gtsam.NonlinearFactorGraph()
-    for f in spde_factors(Rm, groups, key, mean=refl.mean):
-        g.add(f)
     return g
 
 

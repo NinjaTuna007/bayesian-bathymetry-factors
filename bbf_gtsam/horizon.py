@@ -5,12 +5,12 @@ alone. See `bbf_gtsam.depth_rows` for the construction and for how the pruned pa
 is carried.
 """
 import dataclasses
+
 import gtsam
 import numpy as np
 
 from bbf.inference.objective import Problem
 from bbf.ping.horizon import horizon_term
-
 from bbf_gtsam.depth_rows import DepthRows, DepthRowsFactor, depth_graph
 from bbf_gtsam.keys import LinearizationPoint
 

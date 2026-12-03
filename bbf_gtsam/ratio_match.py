@@ -4,7 +4,7 @@ Ola scores the bins of cells seen in several visits by :math:`\tau \sum_\text{ce
 his data term, with predicted means :math:`\bar I_b` at held gains, and gives it the GGN block
 :math:`\tau D^\top (A^\top A - B^\top B) D` (`fisher_rows`, `ggn.assemble`), which in the visits' log means
 :math:`\eta_v = \log \bar I_v` is the Fisher information :math:`\mathrm{diag}(k) - k k^\top / K` of each cell.
-Its square root needs no factorisation: with :math:`w = k / K` over the cell's visits,
+Its square root needs no factorization: with :math:`w = k / K` over the cell's visits,
 :math:`\bigl(\mathrm{diag}(\sqrt k)(I - \mathbf 1 w^\top)\bigr)^\top \bigl(\mathrm{diag}(\sqrt k)(I - \mathbf 1 w^\top)\bigr)
 = \mathrm{diag}(k) - k k^\top / K`, and in Ola's rows that is
 :math:`A - \mathrm{diag}(\sqrt{k_v / K_{c(v)}})\, B_{c(v)}` (row v of A less its cell's row of B, scaled). So a cell
@@ -29,7 +29,6 @@ import scipy.sparse as sp
 from bbf.inference import ggn
 from bbf.inference.objective import Problem, data_vjp, ratio_gains_used
 from bbf.match.ratio import RatioAssignment, fisher_rows, log_ratio_match, visit_shapes
-
 from bbf_gtsam.depth_rows import cap_residuals
 from bbf_gtsam.keys import D, LinearizationPoint
 
@@ -39,7 +38,7 @@ class MatchAt:
     r"""Ola's ratio match at one render.
 
     means: per pass (n, 2, B), the predicted means :math:`\bar I_b`; dI_dS (bins,): :math:`\partial \bar I_b / \partial S_b`, passes
-    ravelled in order; shape, score (U,): per visit :math:`k_v` and :math:`s_v = \partial \log p / \partial \eta_v`; dF_dS: per pass
+    raveled in order; shape, score (U,): per visit :math:`k_v` and :math:`s_v = \partial \log p / \partial \eta_v`; dF_dS: per pass
     (n, 2, B), the match's part of the data term's gradient in S (temper included).
     """
     means: list[np.ndarray]
@@ -125,9 +124,11 @@ def match_graph(problem: Problem,
     rows_at(d): every cell's rows and residuals at full depths d; dF_dS: the match's gradient in S at point (`MatchAt`).
     """
     A, r = rows_at(point.d)
-    exact, _, _ = data_vjp(problem, point.d, dF_dS)
+    exact = data_vjp(problem, point.d, dF_dS)
     remainder = exact + A.T @ r  # the exact gradient minus the rows' -A^T r
     g = gtsam.NonlinearFactorGraph()
     for visits in visits_by_cell(a):
-        g.add(CellFactor(rows_at, point, visits).factor())
+        cell = CellFactor(rows_at, point, visits)
+        if len(cell.keys):  # a cell whose frozen rows touch no depth carries nothing (its rows are 0 in A^T r too)
+            g.add(cell.factor())
     return g, remainder

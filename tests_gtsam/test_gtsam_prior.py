@@ -1,13 +1,12 @@
-"""The GTSAM prior factors against Ola's `bbf.prior` and `bbf.match.Reflectivity`."""
+"""The GTSAM prior factors against Ola's `bbf.prior`."""
 import gtsam
 import numpy as np
 import pytest
+from gtsam_scene import Ordering
 
 from bbf import mesh as M
 from bbf import prior as P
-from bbf.match.reflectivity import Reflectivity
-from bbf_gtsam import B, D, R, element_operator, insert_per_vertex, prior_graph, reflectivity_graph, spde_sqrt
-from gtsam_scene import Ordering
+from bbf_gtsam import B, D, element_operator, insert_per_vertex, prior_graph, spde_sqrt
 
 
 @pytest.fixture(scope="module")
@@ -37,7 +36,7 @@ def test_square_root_reproduces_precision(small: M.Mesh, alpha: int) -> None:
     Rm, groups = spde_sqrt(small, 3.0, 0.5, alpha)
     L = P.precision(small, 3.0, 0.5, alpha).toarray()
     np.testing.assert_allclose((Rm.T @ Rm).toarray(), L, rtol=1e-10, atol=1e-12 * np.abs(L).max())
-    assert sum(len(g) for g in groups) == Rm.shape[0]
+    assert sum(len(g) for g in groups) == Rm.get_shape()[0]
     if alpha == 2:  # one row per vertex on its one-ring
         assert np.diff(Rm.indptr).max() == 7
 
@@ -80,25 +79,7 @@ def test_prior_graph_mode_is_ola_mode(small: M.Mesh) -> None:
     np.testing.assert_allclose(d_new, prior.X @ prior.mu_beta, atol=1e-8)
 
 
-@pytest.mark.parametrize("with_mean", [False, True])
-def test_reflectivity_graph_matches_ola(small: M.Mesh, with_mean: bool) -> None:
-    """Error, H and gradient of the field's prior are Ola's, about zero or about a known mean."""
-    mean = 0.3 * np.sin(small.vertices[:, 0] / 2) if with_mean else None
-    refl = Reflectivity(small, rho=2.0, sigma=0.7, mean=mean)
-    xi = 0.4 * np.cos(small.vertices[:, 0]) * np.sin(small.vertices[:, 1] / 2)
-    g = reflectivity_graph(refl)
-    vals = insert_per_vertex(gtsam.Values(), xi, key=R)
-    assert g.error(vals) == pytest.approx(-refl.log_density(xi), rel=1e-10)
-    o = gtsam.Ordering()
-    for i in range(small.n_vertices):
-        o.push_back(R(i))
-    H, eta = g.linearize(vals).hessian(o)
-    L = refl.Lambda.toarray()
-    np.testing.assert_allclose(H, L, rtol=1e-9, atol=1e-10 * np.abs(L).max())
-    np.testing.assert_allclose(np.ravel(eta), refl.grad(xi), rtol=1e-9, atol=1e-9 * np.abs(refl.grad(xi)).max())
-
-
-def linearised(prior: P.Prior,
+def linearized(prior: P.Prior,
                d: np.ndarray,
                beta: np.ndarray,
                ordering: Ordering) -> tuple[float, np.ndarray, np.ndarray]:
@@ -110,29 +91,24 @@ def linearised(prior: P.Prior,
     return g.error(vals), H, np.ravel(eta)
 
 
-def test_bowl_design_matches_ola(small: M.Mesh, ordering: Ordering) -> None:
-    """A trend from `bowl_design` (constant plus a rise across the track) goes through `Prior.X` unchanged."""
-    tracks = np.column_stack([np.linspace(0.0, 6.0, 7), np.full(7, 2.5)])
-    design = P.bowl_design(small, tracks, scale=2.0)
-    prior = P.Prior(small, rho=3.0, sigma=0.5, mu_beta=np.array([20.0, 1.0]), Sigma_beta=np.diag([4.0, 1.0]),
-                    design=design)
-    d, beta = point(small, prior)
-    err, H, eta = linearised(prior, d, beta, ordering)
-    assert err == pytest.approx(-prior.log_density(d, beta), rel=1e-10)
-    np.testing.assert_allclose(H, prior.joint_precision().toarray(), rtol=1e-9, atol=1e-10 * np.abs(H).max())
-    np.testing.assert_allclose(eta, np.concatenate(prior.grad(d, beta)), rtol=1e-9, atol=1e-9 * np.abs(eta).max())
-
-
 @pytest.mark.parametrize("nu", [None, 1.0])
 @pytest.mark.parametrize("seen", [False, True])
-def test_slope_factor_matches_ola(small: M.Mesh, nu: float | None, seen: bool, ordering: Ordering) -> None:
+@pytest.mark.parametrize("with_mean", [False, True])
+def test_slope_factor_matches_ola(small: M.Mesh, nu: float | None, seen: bool, with_mean: bool, ordering: Ordering) -> None:
     """Gaussian slope: error, H and gradient are Ola's. Student-t: H is his reweighted `Prior.at(d, beta)`, the gradient
-    exact. With `seen`, on every other face only (Ola's `slope_faces`)."""
+    exact. With `seen`, on every other face only (Ola's `slope_faces`); with `with_mean`, about a surface of the depths'
+    own relief (Ola's `slope_mean`, which only the Student-t factor reads)."""
     faces = (np.arange(len(small.triangles)) % 2 == 0) if seen else None
+    v = small.vertices
+    mean = 0.4 * v[:, 0] - 0.2 * v[:, 1] + 0.3 * np.sin(v[:, 0]) if with_mean else None
     prior = P.Prior(small, rho=3.0, sigma=0.5, mu_beta=np.array([20.0]), Sigma_beta=np.array([[4.0]]), slope=0.2,
-                    slope_nu=nu, slope_faces=faces)
+                    slope_nu=nu, slope_faces=faces, slope_mean=mean)
     d, beta = point(small, prior)
-    err, H, eta = linearised(prior, d, beta, ordering)
+    if with_mean and nu is not None:  # the mean must matter: the gradient differs from the one about zero
+        plain = P.Prior(small, rho=3.0, sigma=0.5, mu_beta=np.array([20.0]), Sigma_beta=np.array([[4.0]]), slope=0.2,
+                        slope_nu=nu, slope_faces=faces)
+        assert np.abs(prior.grad(d, beta)[0] - plain.grad(d, beta)[0]).max() > 1e-3
+    err, H, eta = linearized(prior, d, beta, ordering)
     if nu is None:
         assert err == pytest.approx(-prior.log_density(d, beta), rel=1e-10)
     Hp = prior.at(d, beta).joint_precision().toarray()

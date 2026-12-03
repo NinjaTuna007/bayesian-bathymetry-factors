@@ -16,7 +16,7 @@ vertices that the driver adds to the right-hand side of each vertex's damping ro
 the same way.
 
 The factor's keys are the vertices of its pruned rows at the point it is built, and `remainder` is
-computed there, once. The driver rebuilds the factors at every linearisation point, as Ola
+computed there, once. The driver rebuilds the factors at every linearization point, as Ola
 recomputes the rows every step; evaluated elsewhere, row entries on other vertices are left out of
 the Jacobian.
 """
@@ -29,7 +29,6 @@ import numpy as np
 import scipy.sparse as sp
 
 from bbf.inference.objective import Problem
-
 from bbf_gtsam.keys import D, LinearizationPoint
 
 # largest pseudo-residual a row keeps: a row with almost no weight but a gradient would need a
@@ -66,7 +65,7 @@ class DepthRowsFactor:
 
     point: the shared current point (`keys.LinearizationPoint`): the depths of the vertices the factor
     does not own, and the build point. `remainder`: the gradient in d the rows do not carry, at the build point; the
-    graph is linearised there, and rebuilt for every new point.
+    graph is linearized there, and rebuilt for every new point.
     """
 
     def __init__(self, evaluate: Callable[[np.ndarray], DepthRows], point: LinearizationPoint) -> None:

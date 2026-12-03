@@ -3,6 +3,7 @@ import dataclasses
 
 import numpy as np
 import pytest
+from gtsam_scene import COARSE, DEPTH, DR, Ordering, TwoPassScene, ping_times, quiet
 
 from bbf import prior as PR
 from bbf.inference import ggn
@@ -14,19 +15,8 @@ from bbf_gtsam.gauss_newton import Reassign, gauss_newton
 from bbf_gtsam.keys import B
 from bbf_gtsam.laplace import laplace
 from bbf_gtsam.posterior import posterior_graph
-from gtsam_scene import DEPTH, DR, Ordering, TwoPassScene
 
 STEPS = 4
-COARSE = 4.0  # grid spacing (m) of the coarse step in the tests
-
-
-def quiet(_: str) -> None:
-    """A log that drops every line."""
-
-
-def ping_times(scene: TwoPassScene) -> list[np.ndarray]:
-    """Per pass (n,): ping times 0.1 s apart, the passes 100 s apart (so each pass is its own visit)."""
-    return [np.arange(len(p)) * 0.1 + 100.0 * i for i, p in enumerate(scene.poses)]
 
 
 def ratio_problem(scene: TwoPassScene, cells: str) -> O.Problem:
@@ -54,10 +44,10 @@ def test_graph_is_ola_ggn_and_gradient(ratio: O.Problem, two_pass: TwoPassScene,
     _, (gd, gb), det = O.value_and_grad(pb, d0, beta)
     J = jacobians(pb, d0)
     H = ggn.assemble(pb, J, det["S"], det["u"], u_ratio=det["u_ratio"], prior=pb.prior.at(d0, beta)).toarray()
-    post = posterior_graph(pb, J, d0, beta, None, det["u"], O.data_term(pb))
+    post = posterior_graph(pb, J, d0, beta, det["u"], O.data_term(pb))
     n = pb.mesh.n_vertices
-    Hg, eta = post.graph.linearize(post.values).hessian(ordering(n, False, B(0), post.u_keys))
-    rem_d, _ = post.remainder(n, False)
+    Hg, eta = post.graph.linearize(post.values).hessian(ordering(n, B(0), post.u_keys))
+    rem_d = post.remainder(n)
     g = np.ravel(eta).copy()
     g[:n] += rem_d
     np.testing.assert_allclose(Hg, H, rtol=1e-9, atol=1e-9 * np.abs(H).max())
@@ -71,7 +61,7 @@ def test_cell_rows_carry_most_of_the_match_gradient(ratio: O.Problem, two_pass: 
     """At the point J is taken, the cell rows carry the match's gradient: its remainder is rounding next to it."""
     pb, d0, beta = ratio, two_pass.d0, np.array([DEPTH])
     _, _, det = O.value_and_grad(pb, d0, beta)
-    post = posterior_graph(pb, jacobians(pb, d0), d0, beta, None, det["u"], O.data_term(pb))
+    post = posterior_graph(pb, jacobians(pb, d0), d0, beta, det["u"], O.data_term(pb))
     assert np.abs(post.match_remainder).max() < 1e-6 * np.abs(det["grad_d_data"]).max()
 
 
@@ -82,13 +72,13 @@ def reassign_for(scene: TwoPassScene, rm: RatioMatch) -> Reassign:
 
 
 @pytest.mark.parametrize("coarse,per_step", [(None, False), (COARSE, False), (None, True)])
-def test_iterates_are_ola_iterates(two_pass: TwoPassScene, coarse: float | None, per_step: bool) -> None:
-    """Ring cells: plain, with the coarse step, and with the visits reassigned after every step; same steps as Ola's."""
+def test_iterates_are_ola_iterates(two_pass: TwoPassScene, coarse: tuple[float, ...] | None, per_step: bool) -> None:
+    """Ring cells: plain, with the coarse ladder, and with the visits reassigned after every step; same steps as Ola's."""
     pb, d0, beta = ratio_problem(two_pass, "ring"), two_pass.d0, np.array([DEPTH])
     J = jacobians(pb, d0)
     re = reassign_for(two_pass, RatioMatch(cells="ring", model_sd=0.3)) if per_step else None
-    d1, b1, _, _, h1 = ola_gauss_newton(pb, d0, beta, J, max_iter=STEPS, coarse=coarse, reassign=re, log=quiet)
-    d2, b2, _, _, h2 = gauss_newton(pb, d0, beta, J, max_iter=STEPS, coarse=coarse, reassign=re, log=quiet)
+    d1, b1, h1 = ola_gauss_newton(pb, d0, beta, J, max_iter=STEPS, coarse=coarse, reassign=re, log=quiet)
+    d2, b2, h2 = gauss_newton(pb, d0, beta, J, max_iter=STEPS, coarse=coarse, reassign=re, log=quiet)
     assert len(h1) == len(h2) > 2
     np.testing.assert_allclose([h["ell"] for h in h2], [h["ell"] for h in h1], rtol=1e-8)
     np.testing.assert_allclose([h["lam"] for h in h2], [h["lam"] for h in h1], rtol=1e-12)
@@ -117,5 +107,10 @@ def test_no_matched_cells_no_cell_factors(two_pass: TwoPassScene) -> None:
     pb = dataclasses.replace(pb, ratio=empty)
     d0, beta = two_pass.d0, np.array([DEPTH])
     _, _, det = O.value_and_grad(pb, d0, beta)
-    post = posterior_graph(pb, jacobians(pb, d0), d0, beta, None, det["u"], O.data_term(pb))
+    post = posterior_graph(pb, jacobians(pb, d0), d0, beta, det["u"], O.data_term(pb))
     np.testing.assert_array_equal(post.match_remainder, 0.0)
+    # the graph is the one without a ratio match at all: ping factors and prior, no cell factor
+    plain = dataclasses.replace(pb, ratio=None, ratio_gain=None)
+    _, _, det0 = O.value_and_grad(plain, d0, beta)
+    post0 = posterior_graph(plain, jacobians(plain, d0), d0, beta, det0["u"], O.data_term(plain))
+    assert post.graph.size() == post0.graph.size()

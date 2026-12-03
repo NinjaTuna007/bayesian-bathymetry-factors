@@ -18,7 +18,7 @@ import scipy.sparse as sp
 
 from bbf.inference.objective import Problem
 from bbf.ping.first_return import nearest
-
+from bbf.ping.horizon import margin_function
 from bbf_gtsam.depth_rows import DepthRows
 from bbf_gtsam.keys import POSE_DIM
 from bbf_gtsam.ratio_match import MatchAt, cell_rows
@@ -62,6 +62,40 @@ def first_return_pose_rows(problem: Problem,
     if not scored.any():
         return np.zeros((0, POSE_DIM))
     return np.sqrt(rows.W[scored])[:, None] * np.stack(out)[scored]
+
+
+def horizon_pose_rows(problem: Problem,
+                      p: int,
+                      t: int,
+                      d: np.ndarray,
+                      rows: DepthRows) -> np.ndarray:
+    r"""Whitened horizon rows of ping (p, t) in its pose (m, `POSE_DIM`), in the order of `horizon.horizon_rows`.
+
+    rows: that ping's `DepthRows` at d. Row j is :math:`\sqrt{W_j}\, \partial m_j / \partial x`, the block's margin
+    (`bbf.ping.horizon`) differentiated in forward mode through Ola's own compiled margins, with the discrete choices
+    (each sample's triangle and crest) held, as his depth rows hold them. The scored blocks are his: `Horizon.use`
+    and enough predicted seabed (`den_min`), port's blocks first; only the rows with weight are kept, as
+    `depth_rows.whitened_rows` keeps them.
+    """
+    hz, th = problem.horizon, problem.theta
+    if hz is None or hz.use is None:
+        raise ValueError("the problem has no horizon factor, or its scored blocks are not set")
+    nb = problem.labels[p].shape[-1]
+    pose = jnp.asarray(problem.poses[p][t:t + 1])
+    d_ = jnp.asarray(d, dtype=float)
+    out = []
+    for side in (0, 1):
+        f = margin_function(problem.mesh, side, th, problem.u, problem.dr, nb, hz)
+        m_of = lambda x, f=f: f(d_, x)[0][0]
+        den = np.asarray(f(d_, pose)[1][0])
+        dm_dx = np.asarray(jax.jacfwd(m_of)(pose))[:, 0, :]  # (nb, POSE_DIM)
+        scored = np.asarray(hz.use[p][t, side], dtype=bool) & (den >= hz.den_min)
+        out.append(dm_dx[scored])
+    stacked = np.concatenate(out)
+    if len(stacked) != len(rows.W):
+        raise RuntimeError(f"ping ({p}, {t}): {len(stacked)} scored horizon blocks, {len(rows.W)} rows")
+    keep = rows.W > 0
+    return np.sqrt(rows.W[keep])[:, None] * stacked[keep]
 
 
 def match_pose_rows(problem: Problem, match: MatchAt, dS_dx: list[np.ndarray]) -> sp.csr_matrix:

@@ -4,18 +4,17 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from gtsam_scene import DEPTH, DR, N_BINS, SONAR_Z, Ordering, level
 
 from bbf import mesh as M
 from bbf import ping as P
 from bbf import prior as PR
 from bbf.inference import objective as O
-from bbf.ping import first_return
-from bbf.ping import horizon
+from bbf.ping import first_return, horizon
 from bbf_gtsam import B, LinearizationPoint, insert_per_vertex, prior_graph
 from bbf_gtsam.depth_rows import DepthRowsFactor
 from bbf_gtsam.first_return import first_return_graph
 from bbf_gtsam.horizon import horizon_graph
-from gtsam_scene import DEPTH, DR, N_BINS, SONAR_Z, Ordering, level
 
 # Ola's theta of tests/test_ping_horizon.py: high L, so the labels are clean
 TH = P.Theta(noise=1e-7, L=10.0, eps=0.02, eta=1e-6, zeta=1e-6, ell=1.0, log_kappa_mean=0.0, log_kappa_std=0.3)
