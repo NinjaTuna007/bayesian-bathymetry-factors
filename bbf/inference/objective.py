@@ -411,14 +411,21 @@ def _first_return(problem: Problem, d):
     return val, grad, (A, W)
 
 
-def _horizon(problem: Problem, d, rows: bool = True):
+def _horizon(problem: Problem, d):
     """(value, gradient in d, (GGN rows A, weights W)) of the horizon factor; zeros and None without it."""
     pb = problem
     if pb.horizon is None:
         return 0.0, np.zeros(pb.mesh.n_vertices), None
-    val, grad, A, W = horizon_term(pb.mesh, d, pb.poses, pb.labels, pb.theta, pb.u, pb.dr, pb.horizon, rows=rows,
-                                   chunk=pb.chunk)
-    return val, grad, None if A is None else (A, W)
+    val, grad, A, W = horizon_term(pb.mesh, d, pb.poses, pb.labels, pb.theta, pb.u, pb.dr, pb.horizon, chunk=pb.chunk)
+    return val, grad, (A, W)
+
+
+def _horizon_value(problem: Problem, d) -> float:
+    """The horizon factor's value alone; 0 without it."""
+    pb = problem
+    if pb.horizon is None:
+        return 0.0
+    return horizon_term(pb.mesh, d, pb.poses, pb.labels, pb.theta, pb.u, pb.dr, pb.horizon, rows=False, chunk=pb.chunk)[0]
 
 
 def value_and_grad(problem: Problem, d, beta, F=None, u0=None, S=None):
@@ -462,4 +469,4 @@ def value(problem: Problem, d, beta, F=None, u0=None, keep: dict | None = None, 
         keep["fp"] = fp
     val, _ = F(*_args(S, u0))
     return (float(val) + problem.prior.log_density(np.asarray(d), np.asarray(beta))
-            + _first_return(problem, d)[0] + _horizon(problem, d, rows=False)[0])
+            + _first_return(problem, d)[0] + _horizon_value(problem, d))

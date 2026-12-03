@@ -31,6 +31,7 @@ by its barycentric weights.
 import math
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
+from typing import Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -114,6 +115,16 @@ def log_mix(r0, rt, fr: FirstReturn):
 @lru_cache(maxsize=8)
 def _batched(mesh: M.Mesh, side: int, tau: float):
     return jax.jit(jax.vmap(lambda d, pose, u: nearest(mesh, d, pose, side, u, tau), in_axes=(None, 0, None)))
+
+
+@overload
+def first_return_term(mesh: M.Mesh, d, poses: list[np.ndarray], fr: FirstReturn, chunk: int = 256,
+                      scores: Literal[False] = False) -> tuple[float, np.ndarray, sp.csr_matrix, np.ndarray]: ...
+
+
+@overload
+def first_return_term(mesh: M.Mesh, d, poses: list[np.ndarray], fr: FirstReturn, chunk: int = 256, *,
+                      scores: Literal[True]) -> tuple[float, np.ndarray, sp.csr_matrix, np.ndarray, np.ndarray]: ...
 
 
 def first_return_term(mesh: M.Mesh, d, poses: list[np.ndarray], fr: FirstReturn, chunk: int = 256,

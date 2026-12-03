@@ -160,7 +160,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
           horizon: Horizon | None = None, min_range: float = 0.0, fit_shape: bool = False, mode_grid: int = 0,
           temper: float | Sequence[float] = 1.0, kappa_std: float | None = None, far_edge: bool = False,
           far_extent: float = 10.0, ratio: RatioMatch | None = None, coarse=None, slope_seen: bool = False,
-          slope_coarse: float | None = None, onset_after: float = 0.0, log=print) -> dict:
+          slope_coarse: float | None = None, onset_after: float = 0.0, gn=gauss_newton, lap=laplace, log=print) -> dict:
     r"""Run the outer loop from (d0, beta0); returns depths, trend, theta and history.
 
     With `laplace_samples` > 0, also the Laplace posterior standard deviations of the depths
@@ -222,6 +222,10 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
     those of cells seen in at least `RatioMatch.min_visits` visits leave the ping factor for the
     ratio match. The gains and shapes are held through the round; with `RatioMatch.per_step` the cells
     and visits are reassigned after every accepted step.
+
+    gn, lap: the inner loop and the Laplace step, `bbf.inference.gauss_newton.gauss_newton` and
+    `bbf.inference.laplace.laplace` by default; `bbf_gtsam.gauss_newton.gauss_newton` and `bbf_gtsam.laplace.laplace`
+    take the same arguments and run them on a GTSAM factor graph.
     """
     poses = [p.local_poses(mesh.origin) for p in passes]
     ys = [p.y for p in passes]
@@ -232,14 +236,12 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
     history = []
     problem = None
     sub = [np.arange(0, len(p), calib_every) for p in poses]  # the pings theta is fitted on
-    state = {}
 
     def set_up(theta):
         """Labels and first echoes from the data at theta's gain, background and shape: (theta with the measured floor and the water column's lit rate, the problem)."""
         # the echo's onset zone is left out, and the water column before it gives the floor and the
         # lit rate of blocks without a seabed echo, by range
         r0 = [first_echo(p, theta) for p in passes]
-        state["r0"] = r0
         theta = dataclasses.replace(theta, floor=measured_floor(ys, r0, theta, dr, onset))
         labels = [labels_of(p, theta) for p in passes]
         far = None
@@ -332,8 +334,7 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
                 latest["problem"] = ratio_from_render(pb, S, fp, times, ratio)
                 return latest["problem"]
 
-        d, beta, hist = gauss_newton(problem, d, beta, J, max_iter=inner, relin=relin, coarse=coarse,
-                                     reassign=reassign, log=log)
+        d, beta, hist = gn(problem, d, beta, J, max_iter=inner, relin=relin, coarse=coarse, reassign=reassign, log=log)
         problem = latest["problem"]  # the last assignment, when it follows the steps
         if reassign is not None and problem.ratio is not None:
             log(f"round {rnd}: last ratio assignment: {problem.ratio.n_cells} cells in {problem.ratio.n_units} visits")
@@ -346,10 +347,10 @@ def infer(passes: list[Pass], mesh: M.Mesh, prior: Prior, theta: Theta, d0, beta
         out.update(cell_key=ra.cell_key, log_kappa_cell=log_kappa, cell_spread=spread)
     if laplace_samples > 0 and problem is not None:
         t0 = time.time()
-        lap = laplace(problem, d, beta, jacobians(problem, d), n_samples=laplace_samples, rng=seed)
-        out.update(sd_d=lap["sd_d"], sd_beta=lap["sd_beta"])
-        out.update(precision=lap["H"], precision_free=lap["free"])  # for posterior samples after the run
+        post = lap(problem, d, beta, jacobians(problem, d), n_samples=laplace_samples, rng=seed)
+        out.update(sd_d=post["sd_d"], sd_beta=post["sd_beta"])
+        out.update(precision=post["H"], precision_free=post["free"])  # for posterior samples after the run
         if problem.prior.slope_faces is not None:
             out["scored_faces"] = np.asarray(problem.prior.slope_faces, bool)
-        log(f"Laplace: depth sd median {np.median(lap['sd_d']):.2f} m in {time.time() - t0:.0f}s")
+        log(f"Laplace: depth sd median {np.median(post['sd_d']):.2f} m in {time.time() - t0:.0f}s")
     return out

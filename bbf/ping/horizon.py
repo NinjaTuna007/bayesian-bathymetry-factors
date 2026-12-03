@@ -62,6 +62,7 @@ Gauss--Newton rows :math:`A^\top W A`, :math:`W` the Fisher weight of the Bernou
 """
 from dataclasses import dataclass
 from functools import cache
+from typing import Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -223,13 +224,37 @@ def label_prob(m, p0, hz: Horizon):
     return p0 + a * norm.cdf(-z), -a * norm.pdf(z) / hz.sigma
 
 
+def margin_function(mesh: M.Mesh, side: int, theta: Theta, u, dr: float, n_blocks: int, hz: Horizon):
+    """The compiled (d, poses (n, 6)) -> (block margins (n, n_blocks), sample weights (n, n_blocks)) of one side, as
+    `margins` evaluates it; a JAX function of d and the poses."""
+    B = theta.block
+    return _batched(mesh, side, tuple(np.asarray(u).tolist()), float(theta.shadow_margin), float(theta.z_water),
+                    B * dr, (B - 1) / (2 * B), n_blocks, hz.tau, False)
+
+
 def margins(mesh: M.Mesh, d, poses, side: int, theta: Theta, u, dr: float, n_blocks: int, hz: Horizon):
     """Block margins (n, n_blocks) and sample weights (n, n_blocks) of one side of every pose in poses (n, 6)."""
-    B = theta.block
-    f = _batched(mesh, side, tuple(np.asarray(u).tolist()), float(theta.shadow_margin), float(theta.z_water),
-                 B * dr, (B - 1) / (2 * B), n_blocks, hz.tau, False)
+    f = margin_function(mesh, side, theta, u, dr, n_blocks, hz)
     m, den = f(jnp.asarray(d, dtype=float), jnp.asarray(poses))
     return np.asarray(m), np.asarray(den)
+
+
+@overload
+def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarray], theta: Theta, u, dr: float,
+                 hz: Horizon, rows: Literal[True] = True, chunk: int = 32,
+                 scores: Literal[False] = False) -> tuple[float, np.ndarray, sp.csr_matrix, np.ndarray]: ...
+
+
+@overload
+def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarray], theta: Theta, u, dr: float,
+                 hz: Horizon, rows: Literal[True] = True, chunk: int = 32, *,
+                 scores: Literal[True]) -> tuple[float, np.ndarray, sp.csr_matrix, np.ndarray, np.ndarray]: ...
+
+
+@overload
+def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarray], theta: Theta, u, dr: float,
+                 hz: Horizon, rows: Literal[False], chunk: int = 32,
+                 scores: bool = False) -> tuple[float, None, None, None]: ...
 
 
 def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarray], theta: Theta, u, dr: float,
@@ -268,7 +293,7 @@ def horizon_term(mesh: M.Mesh, d, poses: list[np.ndarray], labels: list[np.ndarr
                 p = np.clip(p, 1e-12, 1 - 1e-12)
                 lp = np.where(lit, np.log(p), np.log1p(-p))
                 total += float(lp[sc].sum())
-                if not rows:
+                if grad is None:  # without rows only the value
                     continue
                 g = np.where(lit, dp / p, -dp / (1 - p))  # :math:`\partial \log p(\ell) / \partial m`
                 W = dp**2 / (p * (1 - p))

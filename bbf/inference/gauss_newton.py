@@ -171,7 +171,7 @@ def gauss_newton(problem: Problem, d, beta, J, max_iter: int = 10, tol: float = 
     if not np.isfinite(ell):
         raise FloatingPointError(f"log posterior is {ell} at the start")
     prior_diag = problem.prior.joint_precision().diagonal()[:n]
-    # one basis per spacing: the coarse iterations go through them in turn, largest scale first
+    # one basis per spacing: the coarse iterations go through them in turn, in the order given
     ladder = [] if coarse is None else [coarse_basis(problem.mesh, float(c)) for c in np.atleast_1d(coarse)]
     history: list[dict] = [{"ell": ell, "lam": lam, "step": 0.0, "time": 0.0}]
     log(f"  GN start: ell = {ell:.1f}")
