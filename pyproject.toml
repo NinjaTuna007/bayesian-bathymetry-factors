@@ -12,13 +12,14 @@ dependencies = ["numpy", "scipy", "jax", "scikit-sparse", "rosbags", "pyproj"]
 
 [project.optional-dependencies]
 scripts = ["matplotlib", "pyyaml"]
-dev = ["pytest", "pytest-xdist", "pyright", "ruff"]
+gtsam = ["gtsam"]  # the GTSAM driver (`bbf_gtsam`, `scripts/infer.py --gtsam`)
+dev = ["pytest", "pytest-xdist", "pyright", "ruff", "gtsam"]  # gtsam: tests_gtsam
 
 [tool.setuptools.packages.find]
 include = ["bbf*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "tests_gtsam"]
 pythonpath = ["."]
 markers = ["slow: end-to-end inference runs (minutes)"]
 addopts = "-n 4 --dist loadfile"  # pytest-xdist: four workers, each file on one (its fixtures are shared within it)
