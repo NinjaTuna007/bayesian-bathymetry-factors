@@ -51,7 +51,7 @@ def main():
 
     passes = load_passes(args.passes)
     mesh, d, ex = load_depths(args.truth)
-    xi = ex["xi"]
+    xi = ex.get("xi")  # a truth's reflectivity field, if it has one (fits since the reduction have none: xi = 0)
     br = np.load(args.beam_response)
     th_c = dataclasses.replace(theta_from(ex), beam_knots=br["beam_knots"], beam_log=br["beam_log"])
     cp = [coarsen_pass(p, K) for p in passes]

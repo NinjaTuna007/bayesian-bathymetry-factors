@@ -87,7 +87,7 @@ def main():
                      u=u_grid(cp.n_bins, cp.dr, du=max(0.005, cp.dr / 3)), dr=cp.dr, chunk=32)
         r = np.asarray(bin_ranges(cp.n_bins, cp.dr))
         off = cp.log_power()
-        for name, S, u in (("truth", render(pb, dt, xi=ext["xi"])[0], lk), ("fit", render(pb, df)[0], None)):
+        for name, S, u in (("truth", render(pb, dt, xi=ext.get("xi"))[0], lk), ("fit", render(pb, df)[0], None)):
             for c in (0, 1):
                 g = np.exp(np.asarray(log_gain(r, th.at(c).gain_db)))
                 bg = np.asarray(background(th, c, r[None, :], off[:, None]))

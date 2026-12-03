@@ -40,3 +40,22 @@ def test_save_precision_writes_what_the_scoring_scripts_read(tmp_path):
     # without the scored faces (the slope factor everywhere) there is no seen file
     infer_script.save_precision(tmp_path / "all.npz", {"precision": H, "precision_free": free}, m)
     assert (tmp_path / "all_H.npz").exists() and not (tmp_path / "all_seen.npz").exists()
+
+
+def test_saved_theta_round_trips_with_roughness_and_model_error():
+    """`theta_io` keeps every field a fit sets, the facet roughness and the ping factor's model error among them (a twin
+    rendered from the saved theta must be the fitted model); a state saved before those fields existed reads them as 0."""
+    import dataclasses
+
+    import theta_io
+
+    from bbf.ping import Theta
+
+    th = Theta(noise=1e-7, L=0.6, eps=0.02, eta=1e-6, zeta=1e-6, ell=1.0, log_kappa_mean=0.0, log_kappa_std=1.0,
+               roughness=0.1, model_sd=0.5)
+    saved = theta_io.theta_arrays(th)
+    back = theta_io.theta_from(saved)
+    for f in dataclasses.fields(Theta):
+        np.testing.assert_array_equal(np.asarray(getattr(back, f.name)), np.asarray(getattr(th, f.name)), err_msg=f.name)
+    old = {k: v for k, v in saved.items() if k not in ("theta_roughness", "theta_model_sd")}
+    assert theta_io.theta_from(old).roughness == 0.0 and theta_io.theta_from(old).model_sd == 0.0
