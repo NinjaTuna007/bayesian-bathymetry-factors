@@ -314,8 +314,8 @@ def main():
                     W_ = np.flatnonzero(m)
                     rows = sp.vstack([sp.csr_matrix(ac[j]) @ G[2 * w:2 * w + 2] for j, w in enumerate(W_)]).tocsr()
                     rv = np.einsum("ka,kab,kb->k", ac, R[m], ac)
-                    q = joint_across(path, rows, ea, rv, mesh.n_vertices)
-                    line += f" | joint across NEES / k {q / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
+                    jq = joint_across(path, rows, ea, rv, mesh.n_vertices)
+                    line += f" | joint across NEES / k {jq / len(W_):.4g} (95% bound {1 + 1.645 * np.sqrt(2 / len(W_)):.3f})"
                 print(line)
 
 
